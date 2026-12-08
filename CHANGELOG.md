@@ -2,7 +2,7 @@
 
 All notable changes to Syke are documented here.
 
-## [Unreleased]
+## [0.6.3] - 2026-12-08
 
 ### Memory And Runtime
 
@@ -28,12 +28,26 @@ All notable changes to Syke are documented here.
   when their content changed. It used to rewrite them after every wake,
   and the mtime bumps looked like activity in those harnesses.
 
+### Fixed
+
+- When a provider rejects the stored credential with a 401 during the
+  activation check, interactive `syke setup` and `syke auth` ask for a new
+  API key and retry the same model; a blank answer returns to the auth menu.
+  `syke auth set --use`, `syke auth login --use`, and `syke auth use` exit
+  with the auth code and print the command that replaces the credential.
+  Setup used to send the user back to the model menu, where every retry
+  failed the same way.
+
 ### Web UI
 
 - Every trace opens with the identity text and skills the runtime started
   with, followed by the run prompt. The host records them under
   `control/prompts/` once per version, reading only regular files, so a
   symlinked `SKILL.md` can't copy a file the sandbox hides.
+- Memory IDs in MEMEX text and diffs, traces, the memory inspector and its
+  links, and logs open that memory in a reader panel with Back and Close.
+  Text matches only a full ID, never a prefix. Closing the reader restores
+  focus and scroll position, and the timeline stays where it was.
 
 ## [0.6.2] - 2026-10-22
 
