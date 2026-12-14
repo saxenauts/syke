@@ -1,0 +1,9 @@
+{
+  "name": "Syke Shelf",
+  "short_name": "Syke",
+  "start_url": "/#/shelf",
+  "display": "standalone",
+  "background_color": "#FAFAF8",
+  "theme_color": "#14161A",
+  "description": "Open-source zero-server encrypted viewer and personal Syke shelf."
+}

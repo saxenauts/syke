@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src https: wss: http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' https://sandbox.mysyke.com; base-uri 'none'; form-action 'none';" />
+<meta name="referrer" content="no-referrer" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-title" content="Syke Shelf" />
+<link rel="manifest" href="./manifest.json" />
+<title>Syke Viewer — Encrypted Shelf &amp; Reader</title>
+<style>
+  :root {
+    --bg: #FAFAF8; --surface: #FFFFFF; --subtle: #F2F1EC;
+    --ink: #14161A; --ink-2: #4B525E; --border: #E2E0D8;
+    --green: #0F766E; --amber: #B45309; --red: #B91C1C; --blue: #1D4ED8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--ink); font-family: var(--sans); }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  .bar {
+    flex: 0 0 auto; background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 13px; flex-wrap: wrap;
+  }
+  .bar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+  .title { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 44vw; }
+  .meta { font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
+  .bar-right { display: flex; align-items: center; gap: 8px; }
+  button.btn {
+    border: 1px solid var(--border); background: var(--subtle); color: var(--ink);
+    padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  button.btn:hover { border-color: var(--ink-2); }
+  button.btn-dark { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .badge {
+    font-family: var(--mono); font-size: 10.5px; padding: 3px 8px; border-radius: 99px;
+    background: #F0FDFA; color: var(--green); border: 1px solid #99F6E4;
+  }
+  .workspace { flex: 1 1 auto; display: flex; min-height: 0; overflow: hidden; }
+  aside.shelf {
+    display: none; width: 260px; flex: 0 0 260px; border-right: 1px solid var(--border);
+    background: #F7F6F2; flex-direction: column; overflow: hidden;
+  }
+  aside.shelf.visible { display: flex; }
+  .shelf-head {
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+  }
+  .shelf-list { flex: 1 1 auto; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .shelf-item {
+    text-align: left; border: 1px solid transparent; background: transparent;
+    padding: 9px 10px; border-radius: 7px; cursor: pointer; width: 100%;
+  }
+  .shelf-item:hover { background: var(--subtle); }
+  .shelf-item.active { background: var(--surface); border-color: var(--border); }
+  .shelf-item strong { display: block; font-size: 13px; color: var(--ink); }
+  .shelf-item small { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--green); margin-top: 2px; }
+  .main-col { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .stage { flex: 1 1 auto; position: relative; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
+  iframe#sandboxFrame {
+    flex: 1 1 auto; width: 100%; height: 100%; border: none; background: #fff; display: none;
+  }
+  .panel {
+    max-width: 680px; margin: 40px auto; padding: 24px 26px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 12px; line-height: 1.6;
+  }
+  .panel h1 { font-size: 20px; margin-bottom: 8px; }
+  .panel p { color: var(--ink-2); font-size: 14px; margin-bottom: 10px; }
+  .panel code { font-family: var(--mono); font-size: 12.5px; background: var(--subtle); padding: 2px 5px; border-radius: 4px; }
+  .sas-box {
+    display: none; margin: 14px 0; padding: 14px; border-radius: 8px;
+    background: #FFFBEB; border: 1px solid #FDE68A; text-align: center;
+  }
+  .sas-code { font-family: var(--mono); font-size: 28px; font-weight: 700; letter-spacing: 0.08em; color: var(--amber); }
+  .err { color: var(--red); font-weight: 600; }
+  .ask-drawer {
+    display: none; flex: 0 0 auto; border-top: 1px solid var(--border);
+    background: var(--subtle); padding: 10px 14px; flex-direction: column; gap: 8px;
+  }
+  .ask-drawer.visible { display: flex; }
+  .ask-log {
+    max-height: 150px; overflow-y: auto; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 7px; padding: 9px 12px;
+    font-size: 13px; color: var(--ink-2); line-height: 1.5; white-space: pre-wrap;
+  }
+  .ask-row { display: flex; gap: 8px; }
+  .ask-row input {
+    flex: 1 1 auto; padding: 8px 11px; border: 1px solid var(--border); border-radius: 7px;
+    font-size: 13px; background: var(--surface);
+  }
+  .link-toast {
+    display: none; position: fixed; bottom: 16px; right: 16px; z-index: 20;
+    background: var(--ink); color: #fff; padding: 10px 14px; border-radius: 8px;
+    font-size: 12.5px; max-width: 420px; box-shadow: 0 10px 28px rgba(0,0,0,0.22);
+    gap: 10px; align-items: center;
+  }
+  .link-toast a { color: #93C5FD; word-break: break-all; }
+  .foot {
+    flex: 0 0 auto; border-top: 1px solid var(--border); background: var(--subtle);
+    padding: 5px 14px; font-family: var(--mono); font-size: 10.5px; color: var(--ink-2);
+    display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .foot a { color: var(--blue); text-decoration: none; }
+  @media (max-width: 720px) {
+    .workspace { flex-direction: column; }
+    aside.shelf { width: 100%; flex: 0 0 auto; max-height: 180px; border-right: none; border-bottom: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+  <header class="bar">
+    <div class="bar-left">
+      <span class="dot" id="statusDot"></span>
+      <span class="title" id="pageTitle">Syke Encrypted Viewer</span>
+      <span class="meta" id="pageMeta"></span>
+    </div>
+    <div class="bar-right">
+      <span class="badge" id="trustBadge">Zero-server decrypt</span>
+      <button class="btn" id="copyLinkBtn" style="display:none;">Copy Share Link</button>
+      <button class="btn" id="unpairBtn" style="display:none;">Disconnect</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="shelf" id="shelfAside">
+      <div class="shelf-head">
+        <span>MY PAGES SHELF</span>
+        <button class="btn" id="refreshShelfBtn" style="padding:2px 7px; font-size:11px;">Sync</button>
+      </div>
+      <div class="shelf-list" id="shelfList"></div>
+    </aside>
+
+    <div class="main-col">
+      <main class="stage">
+        <div class="panel" id="statusPanel">
+          <h1 id="panelHeading">Open an encrypted Syke page</h1>
+          <p id="panelBody">
+            Open a private Syke share link (<code>#b=...&amp;r=...&amp;k=...</code>) or pair your iPad via <code>syke pair --browser</code> on your Mac.
+            Unlock keys stay strictly inside your browser — your relay only ever sees scrambled bytes.
+          </p>
+          <div class="sas-box" id="sasBox">
+            <div style="font-size:12px; color:var(--ink-2); margin-bottom:4px;">Match this 6-digit safety code on your Mac:</div>
+            <div class="sas-code" id="sasCode">000-000</div>
+          </div>
+          <p id="ipadNote" style="display:none; color:var(--amber);">
+            <strong>iPadOS tip:</strong> Before pairing your personal shelf, tap Share → <strong>Add to Home Screen</strong> first so Safari keeps your device key in standalone app storage.
+          </p>
+        </div>
+        <iframe
+          id="sandboxFrame"
+          sandbox="allow-scripts"
+          referrerpolicy="no-referrer"
+          title="Sandboxed Syke Page"
+        ></iframe>
+      </main>
+
+      <section class="ask-drawer" id="askDrawer">
+        <div class="ask-log" id="askLog"><strong>Talk to Syke (your awake compute):</strong> Ask anything — encrypted end-to-end to your paired Mac.</div>
+        <div class="ask-row">
+          <input id="askInput" type="text" placeholder="Ask Syke running on your awake Mac…" />
+          <button class="btn btn-dark" id="askSendBtn">Send E2EE</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="link-toast" id="linkToast">
+    <span>External link: <a id="toastHref" href="#" target="_blank" rel="noopener noreferrer"></a></span>
+    <button class="btn" id="toastClose">Close</button>
+  </div>
+
+  <footer class="foot">
+    <span>Open-source static viewer (AGPL-3.0) · Decrypts locally in WebCrypto · Isolated null-origin sandbox</span>
+    <span>
+      <a href="https://github.com/saxenauts/syke" target="_blank" rel="noopener noreferrer">Audit source on GitHub</a>
+      · <span id="buildSha">local/dev</span>
+    </span>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

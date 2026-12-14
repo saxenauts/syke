@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none';" />
+<meta name="referrer" content="no-referrer" />
+<title>Syke Isolated Sandbox</title>
+</head>
+<body>
+<script>
+(function () {
+  var rendered = false;
+  var STRICT_CSP_META = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'wasm-unsafe-eval\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src \'none\'; form-action \'none\'; base-uri \'none\';">';
+
+  function enforceCsp(html) {
+    var cleaned = html.replace(/<meta[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "");
+    if (/<head\b[^>]*>/i.test(cleaned)) {
+      return cleaned.replace(/<head\b[^>]*>/i, function (m) { return m + "\n" + STRICT_CSP_META; });
+    }
+    return STRICT_CSP_META + "\n" + cleaned;
+  }
+
+  window.addEventListener("message", function (event) {
+    if (rendered) return;
+    var data = event.data;
+    if (!data || data.type !== "syke-render" || typeof data.html !== "string") return;
+    rendered = true;
+    document.open();
+    document.write(enforceCsp(data.html));
+    document.close();
+  });
+
+  try {
+    window.parent.postMessage({ type: "syke-sandbox-ready" }, "*");
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>
