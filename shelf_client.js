@@ -108,14 +108,26 @@ export class BrowserRelaySocket {
     this.ws = null;
     this.authed = false;
     this.handlers = new Set();
-    this._authResolve = null;
+    this._authEventId = null;
+    this._subs = new Map();
+    this._pendingEvents = new Map();
+    this._connecting = null;
   }
 
   connect(timeoutMs = 6000) {
-    return new Promise((resolve, reject) => {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return Promise.resolve(this);
+    }
+    if (this._connecting) return this._connecting;
+
+    this._connecting = new Promise((resolve, reject) => {
       const ws = new WebSocket(this.url);
       this.ws = ws;
+      this.authed = false;
+      this._authEventId = null;
+
       const timer = setTimeout(() => {
+        this._connecting = null;
         try {
           ws.close();
         } catch {}
@@ -124,11 +136,20 @@ export class BrowserRelaySocket {
 
       ws.onopen = () => {
         clearTimeout(timer);
+        this._connecting = null;
         resolve(this);
       };
       ws.onerror = () => {
         clearTimeout(timer);
+        this._connecting = null;
         reject(new Error(`WebSocket connection failed (${this.url})`));
+      };
+      ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null;
+          this.authed = false;
+          this._authEventId = null;
+        }
       };
       ws.onmessage = (ev) => {
         let msg;
@@ -139,6 +160,7 @@ export class BrowserRelaySocket {
         }
         if (!Array.isArray(msg)) return;
         const [kind, ...rest] = msg;
+
         if (kind === "AUTH" && typeof rest[0] === "string") {
           const authEvt = finalizeEvent(
             {
@@ -152,14 +174,37 @@ export class BrowserRelaySocket {
             },
             this.sk
           );
+          this._authEventId = authEvt.id;
           ws.send(JSON.stringify(["AUTH", authEvt]));
-          this.authed = true;
-          if (this._authResolve) {
-            this._authResolve();
-            this._authResolve = null;
-          }
           return;
         }
+
+        if (kind === "OK" && typeof rest[0] === "string") {
+          const [evtId, ok, reason] = rest;
+          if (evtId === this._authEventId) {
+            if (ok) {
+              this.authed = true;
+              // Replay active subscriptions and any events deferred by auth-required
+              for (const [subId, filter] of this._subs.entries()) {
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify(["REQ", subId, filter]));
+                }
+              }
+              for (const pendingEvt of this._pendingEvents.values()) {
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify(["EVENT", pendingEvt]));
+                }
+              }
+            }
+            return;
+          }
+          if (ok) {
+            this._pendingEvents.delete(evtId);
+          } else if (!String(reason || "").toLowerCase().includes("auth-required")) {
+            this._pendingEvents.delete(evtId);
+          }
+        }
+
         for (const fn of this.handlers) {
           try {
             fn(msg);
@@ -167,6 +212,18 @@ export class BrowserRelaySocket {
         }
       };
     });
+    return this._connecting;
+  }
+
+  async ensureConnected(timeoutMs = 6000) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return this;
+    await this.connect(timeoutMs);
+    for (const [subId, filter] of this._subs.entries()) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify(["REQ", subId, filter]));
+      }
+    }
+    return this;
   }
 
   onMessage(fn) {
@@ -178,10 +235,14 @@ export class BrowserRelaySocket {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("Relay socket not open");
     }
+    if (event && event.id) {
+      this._pendingEvents.set(event.id, event);
+    }
     this.ws.send(JSON.stringify(["EVENT", event]));
   }
 
   subscribe(subId, filter) {
+    this._subs.set(subId, filter);
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("Relay socket not open");
     }
@@ -189,6 +250,9 @@ export class BrowserRelaySocket {
   }
 
   close() {
+    this._subs.clear();
+    this._pendingEvents.clear();
+    this.authed = false;
     try {
       if (this.ws) this.ws.close();
     } catch {}
@@ -328,4 +392,20 @@ export function unwrapGiftWrapEvent(paired, event) {
   const env = JSON.parse(unwrapped.content);
   if (!env || env.proto !== PROTOCOL_VERSION) return null;
   return { senderPubkey: unwrapped.pubkey, envelope: env };
+}
+
+export function verifyEnvelopeCert(paired, senderPubkey, envelope) {
+  try {
+    if (!envelope || typeof envelope.device_cert !== "string") return false;
+    const certEvt = JSON.parse(envelope.device_cert);
+    if (!verifyEvent(certEvt)) return false;
+    if (String(certEvt.pubkey || "").toLowerCase() !== String(paired.ownerPubkey || "").toLowerCase()) {
+      return false;
+    }
+    const body = JSON.parse(certEvt.content);
+    if (body.role !== "own_device") return false;
+    return String(body.device_pubkey || "").toLowerCase() === String(senderPubkey || "").toLowerCase();
+  } catch {
+    return false;
+  }
 }

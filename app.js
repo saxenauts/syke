@@ -9,6 +9,7 @@ import {
   saveCachedCards,
   startBrowserPairing,
   unwrapGiftWrapEvent,
+  verifyEnvelopeCert,
   wrapAndSendEnvelope,
 } from "./shelf_client.js";
 
@@ -47,6 +48,9 @@ let renderSeq = 0;
 let activeSocket = null;
 let pairedDevice = null;
 let shelfCards = [];
+let pendingAskRequestId = null;
+let latestAskTs = 0;
+const seenEnvelopeIds = new Set();
 
 // --- Helpers ---
 
@@ -235,51 +239,81 @@ async function activatePairedShelf(device) {
     device.skHex.match(/.{2}/g).map((h) => parseInt(h, 16))
   );
   activeSocket = new BrowserRelaySocket(device.relayWs, skBytes);
-  try {
-    await activeSocket.connect();
-    activeSocket.onMessage(async (msg) => {
-      if (msg[0] !== "EVENT" || !msg[2]) return;
-      const evt = msg[2];
-      if (evt.kind !== 1059) return;
-      try {
-        const res = unwrapGiftWrapEvent(device, evt);
-        if (!res) return;
-        const { type, payload } = res.envelope;
-        if (type === "page_card" && payload && payload.sha256) {
-          shelfCards = [
-            payload,
-            ...shelfCards.filter((c) => c.sha256 !== payload.sha256),
-          ];
-          await saveCachedCards(shelfCards);
-          renderShelfList();
-        } else if (type === "remote_ask_result" && payload) {
+  const shelfFilter = () => ({
+    kinds: [1059],
+    "#p": [device.devicePubkey],
+    since: Math.max(0, Math.floor(Date.now() / 1000) - 30 * 86400),
+    limit: 200,
+  });
+
+  activeSocket.onMessage(async (msg) => {
+    if (msg[0] !== "EVENT" || !msg[2]) return;
+    const evt = msg[2];
+    if (evt.kind !== 1059) return;
+    try {
+      const res = unwrapGiftWrapEvent(device, evt);
+      if (!res) return;
+      const { senderPubkey, envelope } = res;
+      if (!verifyEnvelopeCert(device, senderPubkey, envelope)) return;
+      if (envelope.id && seenEnvelopeIds.has(envelope.id)) return;
+      if (envelope.id) seenEnvelopeIds.add(envelope.id);
+
+      const { type, payload, sent_at: sentAt = 0 } = envelope;
+      if (type === "page_card" && payload && payload.sha256) {
+        const card = { ...payload, _ts: Number(sentAt || Date.now() / 1000) };
+        const merged = [card, ...shelfCards.filter((c) => c.sha256 !== payload.sha256)];
+        merged.sort((a, b) => Number(b._ts || b.expires_at || 0) - Number(a._ts || a.expires_at || 0));
+        shelfCards = merged;
+        await saveCachedCards(shelfCards);
+        renderShelfList();
+      } else if (type === "remote_ask_result" && payload) {
+        const matchesPending = pendingAskRequestId && payload.request_id === pendingAskRequestId;
+        const isNewestIdle = !pendingAskRequestId && Number(sentAt) >= latestAskTs;
+        if (matchesPending || isNewestIdle) {
+          if (matchesPending) pendingAskRequestId = null;
+          latestAskTs = Math.max(latestAskTs, Number(sentAt || 0));
           const text = payload.ok
             ? payload.answer
             : `Error from ${device.hostName}: ${payload.error}`;
           askLog.textContent = `Syke (${device.hostName}):\n${text}`;
         }
-      } catch {}
-    });
+      }
+    } catch {}
+  });
 
-    const since = Math.max(0, Math.floor(Date.now() / 1000) - 14 * 86400);
-    activeSocket.subscribe("syke-shelf", {
-      kinds: [1059],
-      "#p": [device.devicePubkey],
-      since,
-      limit: 200,
-    });
-  } catch (err) {
-    askLog.textContent = `Relay offline (${err.message}). Cached shelf cards still open when relay returns.`;
-  }
+  const connectAndSubscribe = async () => {
+    try {
+      await activeSocket.ensureConnected();
+      activeSocket.subscribe("syke-shelf", shelfFilter());
+    } catch (err) {
+      askLog.textContent = `Relay offline (${err.message}). Cached shelf cards still open when relay returns.`;
+    }
+  };
+  await connectAndSubscribe();
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && activeSocket && pairedDevice) {
+      connectAndSubscribe();
+    }
+  });
+  window.addEventListener("online", () => {
+    if (activeSocket && pairedDevice) connectAndSubscribe();
+  });
 }
 
-refreshShelfBtn.addEventListener("click", () => {
+refreshShelfBtn.addEventListener("click", async () => {
   if (activeSocket && pairedDevice) {
-    activeSocket.subscribe("syke-shelf-" + Date.now(), {
-      kinds: [1059],
-      "#p": [pairedDevice.devicePubkey],
-      limit: 100,
-    });
+    try {
+      await activeSocket.ensureConnected();
+      activeSocket.subscribe("syke-shelf", {
+        kinds: [1059],
+        "#p": [pairedDevice.devicePubkey],
+        since: Math.max(0, Math.floor(Date.now() / 1000) - 30 * 86400),
+        limit: 200,
+      });
+    } catch (err) {
+      askLog.textContent = `Could not refresh shelf: ${err.message}`;
+    }
   }
 });
 
@@ -291,22 +325,26 @@ unpairBtn.addEventListener("click", async () => {
   window.location.reload();
 });
 
-function sendRemoteAsk() {
+async function sendRemoteAsk() {
   if (!activeSocket || !pairedDevice) return;
   const q = askInput.value.trim();
   if (!q) return;
   askInput.value = "";
+  const reqId = crypto.randomUUID ? crypto.randomUUID() : `ask-${Date.now()}`;
+  pendingAskRequestId = reqId;
   askLog.textContent = `You → ${pairedDevice.hostName} (E2EE): "${q}"\nWaiting for ${pairedDevice.hostName} to run Syke…`;
   try {
+    await activeSocket.ensureConnected();
     wrapAndSendEnvelope(
       activeSocket,
       pairedDevice,
       pairedDevice.hostPubkey,
       "remote_ask",
-      { question: q },
+      { question: q, request_id: reqId },
       3600
     );
   } catch (err) {
+    pendingAskRequestId = null;
     askLog.textContent = `Could not send encrypted ask: ${err.message}`;
   }
 }
