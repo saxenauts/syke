@@ -1,4 +1,4 @@
-// Real browser Nostr NIP-42 + NIP-44/59 client + IndexedDB key store for paired iPad/browser Shelf.
+// Real browser Nostr NIP-42 + NIP-44/59 client + IndexedDB key store for paired iPad/browser viewer.
 import {
   bytesToHex,
   finalizeEvent,
@@ -13,7 +13,23 @@ import {
 const DB_NAME = "syke_device_v1";
 const STORE_NAME = "kv";
 const PAIR_EVENT_KIND = 21059;
-const PROTOCOL_VERSION = "syke.protocol.v1";
+const PROTOCOL_V2 = "syke.protocol.v2";
+const PROTOCOL_V1 = "syke.protocol.v1";
+const MAX_FUTURE_SKEW_S = 300;
+const MAX_SEEN_IDS = 2000;
+
+const LEGACY_TYPE_MAP = {
+  page_card: "page/card",
+  memex_delta: "peer/note",
+  remote_ask: "task/request",
+  remote_ask_chunk: "task/update",
+  remote_ask_result: "task/result",
+  device_revoke: "device/revoke",
+};
+
+export function canonicalMessageType(rawType) {
+  return LEGACY_TYPE_MAP[rawType] || rawType;
+}
 
 // --- IndexedDB Storage (survives standalone PWA restarts; isolated from null-origin iframe) ---
 
@@ -58,6 +74,34 @@ export async function idbClearAll() {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+export async function requestPersistentStorage() {
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === "function") {
+      return await navigator.storage.persist();
+    }
+  } catch {}
+  return false;
+}
+
+export async function loadSeenIds() {
+  const list = (await idbGet("seen_envelope_ids")) || [];
+  return new Set(Array.isArray(list) ? list : []);
+}
+
+export async function saveSeenIds(seenSet) {
+  const arr = Array.from(seenSet).slice(-MAX_SEEN_IDS);
+  await idbSet("seen_envelope_ids", arr);
+}
+
+export async function loadRevokedPubkeys() {
+  const list = (await idbGet("revoked_pubkeys")) || [];
+  return new Set(Array.isArray(list) ? list.map((p) => String(p).toLowerCase()) : []);
+}
+
+export async function saveRevokedPubkeys(revokedSet) {
+  await idbSet("revoked_pubkeys", Array.from(revokedSet));
 }
 
 // --- Pairing Invite Decoding & Deterministic 6-Digit Safety Code (matches Python syke/net/pairing.py) ---
@@ -267,6 +311,7 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
   if (Date.now() / 1000 > inv.expiresAt) {
     throw new Error("Pairing link expired — run `syke pair --browser` again on your Mac.");
   }
+  await requestPersistentStorage();
   const sk = generateSecretKey();
   const pk = getPublicKey(sk);
   const sas = await computeSafetyCode(inv.ownerPubkey, pk, inv.nonce);
@@ -285,8 +330,9 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
     type: "pair_request",
     nonce: inv.nonce,
     device_name: deviceName,
-    device_os: navigator.platform || "browser",
+    device_os: "browser",
     device_pubkey: pk,
+    request_coadmin: false,
   });
   const encReq = nip44.v2.encrypt(reqBody, convKey);
   const reqEvt = finalizeEvent(
@@ -348,14 +394,16 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
   });
 }
 
-// --- Paired Shelf & Remote E2EE Talk to Syke ---
+// --- Paired Pages & Remote E2EE Talk to Syke ---
 
 export async function loadPairedDevice() {
   return await idbGet("paired_device");
 }
 
 export async function loadCachedCards() {
-  return (await idbGet("shelf_cards")) || [];
+  const now = Math.floor(Date.now() / 1000);
+  const cards = (await idbGet("shelf_cards")) || [];
+  return cards.filter((c) => !c.expires_at || Number(c.expires_at) > now);
 }
 
 export async function saveCachedCards(cards) {
@@ -365,9 +413,10 @@ export async function saveCachedCards(cards) {
 export function wrapAndSendEnvelope(sock, paired, receiverPubkey, msgType, payload, ttlS = 3600) {
   const sk = hexToBytes(paired.skHex);
   const envId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
+  const canonType = canonicalMessageType(msgType);
   const envelope = {
-    proto: PROTOCOL_VERSION,
-    type: msgType,
+    proto: PROTOCOL_V2,
+    type: canonType,
     id: envId,
     sent_at: Math.floor(Date.now() / 1000),
     ttl_s: ttlS,
@@ -390,21 +439,71 @@ export function unwrapGiftWrapEvent(paired, event) {
   const sk = hexToBytes(paired.skHex);
   const unwrapped = nip59.unwrapEvent(event, sk);
   const env = JSON.parse(unwrapped.content);
-  if (!env || env.proto !== PROTOCOL_VERSION) return null;
+  if (!env || (env.proto !== PROTOCOL_V2 && env.proto !== PROTOCOL_V1)) return null;
   return { senderPubkey: unwrapped.pubkey, envelope: env };
 }
 
-export function verifyEnvelopeCert(paired, senderPubkey, envelope) {
+export function verifyOwnerRevocationCert(ownerPubkey, certJson) {
   try {
-    if (!envelope || typeof envelope.device_cert !== "string") return false;
+    if (typeof certJson !== "string" || !certJson) return null;
+    const evt = JSON.parse(certJson);
+    if (!verifyEvent(evt)) return null;
+    if (evt.kind !== 30078) return null;
+    if (String(evt.pubkey || "").toLowerCase() !== String(ownerPubkey || "").toLowerCase()) {
+      return null;
+    }
+    const claims = JSON.parse(evt.content);
+    if (!claims || claims.role !== "revocation" || !claims.revoked_pubkey) return null;
+    return String(claims.revoked_pubkey).toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function verifyOwnerRosterEvent(ownerPubkey, evtOrJson) {
+  try {
+    const evt = typeof evtOrJson === "string" ? JSON.parse(evtOrJson) : evtOrJson;
+    if (!evt || !verifyEvent(evt) || evt.kind !== 30078) return null;
+    if (String(evt.pubkey || "").toLowerCase() !== String(ownerPubkey || "").toLowerCase()) {
+      return null;
+    }
+    const claims = JSON.parse(evt.content);
+    if (!claims || claims.v !== 2 || typeof claims.roster_seq !== "number") return null;
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+export function verifyEnvelopeCert(paired, senderPubkey, envelope, revokedPubkeys = null) {
+  try {
+    if (!envelope || typeof envelope !== "object") return false;
+    const senderLc = String(senderPubkey || "").toLowerCase();
+    const ownerLc = String(paired.ownerPubkey || "").toLowerCase();
+    if (revokedPubkeys && revokedPubkeys.has(senderLc)) return false;
+
+    // Enforce TTL freshness & future-skew limits (blocks stale sleep replays)
+    const now = Math.floor(Date.now() / 1000);
+    const sentAt = Number(envelope.sent_at);
+    const ttlS = Number(envelope.ttl_s);
+    if (!Number.isFinite(sentAt) || !Number.isFinite(ttlS) || ttlS <= 0) return false;
+    if (sentAt > now + MAX_FUTURE_SKEW_S) return false;
+    if (now > sentAt + ttlS) return false;
+
+    if (senderLc === ownerLc && !envelope.device_cert) {
+      return true;
+    }
+    if (typeof envelope.device_cert !== "string") return false;
     const certEvt = JSON.parse(envelope.device_cert);
     if (!verifyEvent(certEvt)) return false;
-    if (String(certEvt.pubkey || "").toLowerCase() !== String(paired.ownerPubkey || "").toLowerCase()) {
+    if (String(certEvt.pubkey || "").toLowerCase() !== ownerLc) {
       return false;
     }
     const body = JSON.parse(certEvt.content);
     if (body.role !== "own_device") return false;
-    return String(body.device_pubkey || "").toLowerCase() === String(senderPubkey || "").toLowerCase();
+    const devPk = String(body.device_pubkey || "").toLowerCase();
+    if (revokedPubkeys && revokedPubkeys.has(devPk)) return false;
+    return devPk === senderLc;
   } catch {
     return false;
   }

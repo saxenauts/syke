@@ -1,15 +1,23 @@
-// Syke Open-Source Static Viewer + Paired iPad Shelf PWA + Remote E2EE Talk to Syke.
+// Syke Open-Source Static Viewer + Paired Device Pages + Remote E2EE Talk to Syke.
 // Zero runtime CDNs. Decrypts locally via WebCrypto and renders inside an isolated null-origin sandbox.
 
 import {
   BrowserRelaySocket,
+  canonicalMessageType,
   idbClearAll,
   loadCachedCards,
   loadPairedDevice,
+  loadRevokedPubkeys,
+  loadSeenIds,
+  requestPersistentStorage,
   saveCachedCards,
+  saveRevokedPubkeys,
+  saveSeenIds,
   startBrowserPairing,
   unwrapGiftWrapEvent,
   verifyEnvelopeCert,
+  verifyOwnerRevocationCert,
+  verifyOwnerRosterEvent,
   wrapAndSendEnvelope,
 } from "./shelf_client.js";
 
@@ -50,7 +58,8 @@ let pairedDevice = null;
 let shelfCards = [];
 let pendingAskRequestId = null;
 let latestAskTs = 0;
-const seenEnvelopeIds = new Set();
+let seenEnvelopeIds = new Set();
+let revokedPubkeys = new Set();
 
 // --- Helpers ---
 
@@ -145,12 +154,37 @@ async function decryptSykeBlob(rawBytes, expectedSha256, keyB64url) {
   return { html, meta: envelope };
 }
 
+async function resolveBlobRefPayload(payload) {
+  if (!payload || typeof payload !== "object" || !payload._blob_ref) return payload;
+  const ref = payload._blob_ref;
+  const sha = String(ref.sha256 || "").trim().toLowerCase();
+  const relayUrl = normalizeRelayUrl(ref.relay_url || (pairedDevice && pairedDevice.relayHttp));
+  const key = String(ref.key_b64url || "").trim();
+  if (!HEX64_RE.test(sha) || !key) {
+    throw new Error("Invalid _blob_ref pointer");
+  }
+  let resp = await fetch(`${relayUrl}/blob/${sha}`, { mode: "cors", credentials: "omit" });
+  if (resp.status === 404) {
+    resp = await fetch(`${relayUrl}/${sha}`, { mode: "cors", credentials: "omit" });
+  }
+  if (!resp.ok) {
+    throw new Error(`Spilled payload fetch failed (HTTP ${resp.status})`);
+  }
+  const rawBuf = await resp.arrayBuffer();
+  const { html: jsonText } = await decryptSykeBlob(rawBuf, sha, key);
+  return JSON.parse(jsonText);
+}
+
 function showError(heading, detail) {
   statusDot.style.background = "#B91C1C";
   trustBadge.textContent = "Error";
   trustBadge.style.color = "#B91C1C";
   panelHeading.textContent = heading;
-  panelBody.innerHTML = `<span class="err">${String(detail).replace(/</g, "&lt;")}</span>`;
+  panelBody.textContent = "";
+  const errSpan = document.createElement("span");
+  errSpan.className = "err";
+  errSpan.textContent = String(detail);
+  panelBody.appendChild(errSpan);
   statusPanel.style.display = "block";
   sandboxFrame.style.display = "none";
 }
@@ -187,24 +221,36 @@ async function openEncryptedBlob(b, relayUrl, k) {
   deliverHtmlToSandbox(html);
 }
 
-// --- Paired Shelf UI & Remote Talk to Syke ---
+// --- Paired Pages UI & Remote Talk to Syke (Zero innerHTML XSS) ---
 
 function renderShelfList() {
-  shelfList.innerHTML = "";
-  if (!shelfCards.length) {
-    shelfList.innerHTML =
-      '<div style="padding:10px; font-size:12.5px; color:var(--ink-2);">No pinned pages synced yet. Run <code>syke page pin ./index.html</code> on your Mac.</div>';
+  shelfList.textContent = "";
+  const now = Math.floor(Date.now() / 1000);
+  const activeCards = shelfCards.filter((c) => !c.expires_at || Number(c.expires_at) > now);
+  if (!activeCards.length) {
+    const empty = document.createElement("div");
+    empty.style.cssText = "padding:10px; font-size:12.5px; color:var(--ink-2);";
+    empty.textContent = "No saved pages synced yet. Run `syke page pin ./index.html` on your Mac.";
+    shelfList.appendChild(empty);
     return;
   }
-  shelfCards.forEach((card, idx) => {
+  activeCards.forEach((card, idx) => {
     const btn = document.createElement("button");
     btn.className = "shelf-item";
-    const statusLabel = card.cached
-      ? `● Cached · ${card.source_machine || "device"} (works asleep)`
-      : `○ Live on ${card.source_machine || "device"}`;
-    btn.innerHTML = `<strong>${String(card.title || "Untitled").replace(/</g, "&lt;")}</strong><small>${statusLabel}</small>`;
+    const strong = document.createElement("strong");
+    strong.textContent = String(card.title || "Untitled");
+    const small = document.createElement("small");
+    const machine = String(card.source_machine || "device");
+    small.textContent = card.cached
+      ? `● Cached · ${machine} (works asleep)`
+      : `○ Live on ${machine}`;
+    btn.appendChild(strong);
+    btn.appendChild(small);
+
     btn.addEventListener("click", async () => {
-      shelfList.querySelectorAll(".shelf-item").forEach((el, i) => el.classList.toggle("active", i === idx));
+      shelfList
+        .querySelectorAll(".shelf-item")
+        .forEach((el, i) => el.classList.toggle("active", i === idx));
       try {
         await openEncryptedBlob(
           card.sha256,
@@ -212,7 +258,7 @@ function renderShelfList() {
           card.key_b64url
         );
       } catch (err) {
-        showError("Could not open pinned page", err.message || err);
+        showError("Could not open saved page", err.message || err);
       }
     });
     shelfList.appendChild(btn);
@@ -221,10 +267,14 @@ function renderShelfList() {
 
 async function activatePairedShelf(device) {
   pairedDevice = device;
+  await requestPersistentStorage();
+  seenEnvelopeIds = await loadSeenIds();
+  revokedPubkeys = await loadRevokedPubkeys();
+
   shelfAside.classList.add("visible");
   askDrawer.classList.add("visible");
   unpairBtn.style.display = "inline-block";
-  pageTitle.textContent = `Syke Shelf (${device.deviceName})`;
+  pageTitle.textContent = `Syke Pages (${device.deviceName})`;
   pageMeta.textContent = `paired with ${device.hostName}`;
   trustBadge.textContent = "Paired E2EE Device";
 
@@ -233,7 +283,7 @@ async function activatePairedShelf(device) {
 
   panelHeading.textContent = `Connected to ${device.hostName}`;
   panelBody.textContent =
-    "Tap any pinned page on the left to unlock it locally (works even if your MacBook is asleep), or ask Syke a question below.";
+    "Tap any saved page on the left to unlock it locally (works even if your Macs are off), or ask Syke a question below.";
 
   const skBytes = new Uint8Array(
     device.skHex.match(/.{2}/g).map((h) => parseInt(h, 16))
@@ -245,37 +295,115 @@ async function activatePairedShelf(device) {
     since: Math.max(0, Math.floor(Date.now() / 1000) - 30 * 86400),
     limit: 200,
   });
+  const controlFilter = () => ({
+    kinds: [30078],
+    authors: [device.ownerPubkey],
+    limit: 50,
+  });
 
   activeSocket.onMessage(async (msg) => {
     if (msg[0] !== "EVENT" || !msg[2]) return;
     const evt = msg[2];
+
+    // Pass-0 owner control events (syke-roster / syke-revocation)
+    if (evt.kind === 30078) {
+      const roster = verifyOwnerRosterEvent(device.ownerPubkey, evt);
+      if (roster && roster.revoked) {
+        let changed = false;
+        for (const rpk of Object.keys(roster.revoked)) {
+          const lc = String(rpk).toLowerCase();
+          if (!revokedPubkeys.has(lc)) {
+            revokedPubkeys.add(lc);
+            changed = true;
+          }
+        }
+        if (changed) await saveRevokedPubkeys(revokedPubkeys);
+        return;
+      }
+      const revPk = verifyOwnerRevocationCert(device.ownerPubkey, JSON.stringify(evt));
+      if (revPk && !revokedPubkeys.has(revPk)) {
+        revokedPubkeys.add(revPk);
+        await saveRevokedPubkeys(revokedPubkeys);
+      }
+      return;
+    }
+
     if (evt.kind !== 1059) return;
     try {
       const res = unwrapGiftWrapEvent(device, evt);
       if (!res) return;
       const { senderPubkey, envelope } = res;
-      if (!verifyEnvelopeCert(device, senderPubkey, envelope)) return;
+      if (!verifyEnvelopeCert(device, senderPubkey, envelope, revokedPubkeys)) return;
       if (envelope.id && seenEnvelopeIds.has(envelope.id)) return;
-      if (envelope.id) seenEnvelopeIds.add(envelope.id);
+      if (envelope.id) {
+        seenEnvelopeIds.add(envelope.id);
+        await saveSeenIds(seenEnvelopeIds);
+      }
 
-      const { type, payload, sent_at: sentAt = 0 } = envelope;
-      if (type === "page_card" && payload && payload.sha256) {
-        const card = { ...payload, _ts: Number(sentAt || Date.now() / 1000) };
+      const type = canonicalMessageType(envelope.type);
+      const sentAt = Number(envelope.sent_at || 0);
+      const payload = await resolveBlobRefPayload(envelope.payload);
+
+      if (type === "device/revoke" && payload) {
+        const verifiedPk =
+          String(senderPubkey).toLowerCase() === String(device.ownerPubkey).toLowerCase()
+            ? String(payload.revoked_pubkey || "").toLowerCase()
+            : verifyOwnerRevocationCert(device.ownerPubkey, payload.revocation_cert_json);
+        if (verifiedPk) {
+          revokedPubkeys.add(verifiedPk);
+          await saveRevokedPubkeys(revokedPubkeys);
+        }
+        return;
+      }
+
+      if (type === "peer/roster" && payload && payload.roster_event_json) {
+        const roster = verifyOwnerRosterEvent(device.ownerPubkey, payload.roster_event_json);
+        if (roster && roster.revoked) {
+          for (const rpk of Object.keys(roster.revoked)) {
+            revokedPubkeys.add(String(rpk).toLowerCase());
+          }
+          await saveRevokedPubkeys(revokedPubkeys);
+        }
+        return;
+      }
+
+      if (type === "page/card" && payload && payload.sha256) {
+        const card = { ...payload, _ts: sentAt || Math.floor(Date.now() / 1000) };
         const merged = [card, ...shelfCards.filter((c) => c.sha256 !== payload.sha256)];
         merged.sort((a, b) => Number(b._ts || b.expires_at || 0) - Number(a._ts || a.expires_at || 0));
         shelfCards = merged;
         await saveCachedCards(shelfCards);
         renderShelfList();
-      } else if (type === "remote_ask_result" && payload) {
-        const matchesPending = pendingAskRequestId && payload.request_id === pendingAskRequestId;
-        const isNewestIdle = !pendingAskRequestId && Number(sentAt) >= latestAskTs;
+      } else if (type === "page/delete" && payload) {
+        const targetSha = String(payload.sha256 || "").toLowerCase();
+        const targetId = String(payload.card_id || "");
+        shelfCards = shelfCards.filter(
+          (c) =>
+            (!targetSha || String(c.sha256 || "").toLowerCase() !== targetSha) &&
+            (!targetId || String(c.card_id || "") !== targetId)
+        );
+        await saveCachedCards(shelfCards);
+        renderShelfList();
+      } else if (type === "task/update" && payload) {
+        const reqId = payload.request_id || payload.id;
+        if (pendingAskRequestId && reqId === pendingAskRequestId) {
+          const msgText =
+            (payload.status && payload.status.message) ||
+            `${payload.machine || device.hostName} is thinking…`;
+          askLog.textContent = `${msgText}`;
+        }
+      } else if (type === "task/result" && payload) {
+        const reqId = payload.request_id || payload.id;
+        const matchesPending = pendingAskRequestId && reqId === pendingAskRequestId;
+        const isNewestIdle = !pendingAskRequestId && sentAt >= latestAskTs;
         if (matchesPending || isNewestIdle) {
           if (matchesPending) pendingAskRequestId = null;
-          latestAskTs = Math.max(latestAskTs, Number(sentAt || 0));
+          latestAskTs = Math.max(latestAskTs, sentAt);
+          const machine = payload.machine || device.hostName;
           const text = payload.ok
             ? payload.answer
-            : `Error from ${device.hostName}: ${payload.error}`;
-          askLog.textContent = `Syke (${device.hostName}):\n${text}`;
+            : `Error from ${machine}: ${payload.error}`;
+          askLog.textContent = `Syke (${machine}):\n${text}`;
         }
       }
     } catch {}
@@ -284,9 +412,10 @@ async function activatePairedShelf(device) {
   const connectAndSubscribe = async () => {
     try {
       await activeSocket.ensureConnected();
+      activeSocket.subscribe("syke-control", controlFilter());
       activeSocket.subscribe("syke-shelf", shelfFilter());
     } catch (err) {
-      askLog.textContent = `Relay offline (${err.message}). Cached shelf cards still open when relay returns.`;
+      askLog.textContent = `Relay offline (${err.message}). Cached pages still open when relay returns.`;
     }
   };
   await connectAndSubscribe();
@@ -305,6 +434,11 @@ refreshShelfBtn.addEventListener("click", async () => {
   if (activeSocket && pairedDevice) {
     try {
       await activeSocket.ensureConnected();
+      activeSocket.subscribe("syke-control", {
+        kinds: [30078],
+        authors: [pairedDevice.ownerPubkey],
+        limit: 50,
+      });
       activeSocket.subscribe("syke-shelf", {
         kinds: [1059],
         "#p": [pairedDevice.devicePubkey],
@@ -312,7 +446,7 @@ refreshShelfBtn.addEventListener("click", async () => {
         limit: 200,
       });
     } catch (err) {
-      askLog.textContent = `Could not refresh shelf: ${err.message}`;
+      askLog.textContent = `Could not refresh pages: ${err.message}`;
     }
   }
 });
@@ -339,8 +473,21 @@ async function sendRemoteAsk() {
       activeSocket,
       pairedDevice,
       pairedDevice.hostPubkey,
-      "remote_ask",
-      { question: q, request_id: reqId },
+      "task/request",
+      {
+        jsonrpc: "2.0",
+        method: "message/send",
+        id: reqId,
+        request_id: reqId,
+        question: q,
+        params: {
+          message: {
+            role: "user",
+            messageId: reqId,
+            parts: [{ kind: "text", text: q }],
+          },
+        },
+      },
       3600
     );
   } catch (err) {
@@ -476,7 +623,7 @@ async function boot() {
     return;
   }
 
-  // Mode 3: Paired Personal Shelf (`#/shelf` or default when already paired)
+  // Mode 3: Paired Device Pages (`#/shelf` or default when already paired)
   try {
     const existing = await loadPairedDevice();
     if (existing) {

@@ -15,10 +15,13 @@
 
   function enforceCsp(html) {
     var cleaned = html.replace(/<meta[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "");
-    if (/<head\b[^>]*>/i.test(cleaned)) {
-      return cleaned.replace(/<head\b[^>]*>/i, function (m) { return m + "\n" + STRICT_CSP_META; });
-    }
-    return STRICT_CSP_META + "\n" + cleaned;
+    var doctype = "";
+    cleaned = cleaned.replace(/^\s*(<!DOCTYPE\b[^>]*>)/i, function (_m, dt) {
+      doctype = dt + "\n";
+      return "";
+    });
+    // Always inject CSP unconditionally before any page content (defeats <!-- <head> --> bypasses).
+    return doctype + STRICT_CSP_META + "\n" + cleaned;
   }
 
   window.addEventListener("message", function (event) {
