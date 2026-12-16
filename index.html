@@ -79,11 +79,13 @@
 
   html, body {
     height: 100%;
+    height: var(--app-h, 100dvh);
     background: var(--bg-primary);
     color: var(--text-primary);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+    overscroll-behavior: none;
   }
 
   body {
@@ -1202,24 +1204,218 @@
     word-break: break-all;
   }
 
-  /* --- Portrait Mobile / iPad Bottom Sheet for Ask Syke --- */
+  /* --- Mobile-Only Controls (hidden on desktop > 720px) --- */
+  .mobile-back-btn {
+    display: none;
+    padding: 5px 8px;
+    font-size: 13px;
+    font-weight: 560;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .mobile-tabbar {
+    display: none;
+  }
+
+  .msg-retry-row {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* --- Minimal Full-Screen Phone App Shell (<= 720px) --- */
   @media (max-width: 720px) {
+    :root {
+      --bar-h: 44px;
+      --tabbar-h: calc(52px + env(safe-area-inset-bottom, 0px));
+    }
+
     .page-meta { display: none; }
-    .drawer-right {
-      top: auto;
+    .topbar {
+      padding: 4px 10px;
+      gap: 6px;
+    }
+
+    /* Move Pages & Ask out of crammed top bar into thumb-reachable bottom tabs */
+    body[data-mode="paired"] #pagesDrawerBtn,
+    body[data-mode="paired"] #askDrawerBtn {
+      display: none !important;
+    }
+
+    /* When reading a saved page on phone, swap wordmark for clean ← Pages back button */
+    body[data-mode="paired"][data-mobile-view="reader"] .mobile-back-btn {
+      display: inline-flex;
+    }
+    body[data-mode="paired"][data-mobile-view="reader"] .wordmark,
+    body[data-mode="paired"][data-mobile-view="reader"] .bar-sep {
+      display: none !important;
+    }
+
+    /* Bottom 2-tab navigation bar (Pages | Ask) — paired mode only */
+    body[data-mode="paired"] .mobile-tabbar {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      flex: 0 0 auto;
+      height: var(--tabbar-h);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+      background: var(--bg-bar);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-top: 1px solid var(--border-soft);
+      z-index: 55;
+    }
+
+    body.chrome-hidden .mobile-tabbar,
+    body.keyboard-open .mobile-tabbar {
+      display: none !important;
+    }
+
+    .mobile-tab {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 52px;
+      background: transparent;
+      border: none;
+      border-top: 2px solid transparent;
+      color: var(--text-secondary);
+      font-size: 14px;
+      font-weight: 560;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .mobile-tab.active {
+      color: var(--text-primary);
+      border-top-color: var(--accent-acid);
+    }
+
+    /* Full-screen Pages & Ask tabs on phone (no cramped 68vh sheet or 90vw slide-over) */
+    body[data-mode="paired"] .scrim {
+      display: none !important;
+    }
+
+    body[data-mode="paired"] .drawer-left,
+    body[data-mode="paired"] .drawer-right {
+      top: env(safe-area-inset-top, 0px);
       left: 0;
       right: 0;
-      bottom: 0;
+      bottom: var(--tabbar-h);
       width: 100%;
-      height: 68vh;
-      border-left: none;
-      border-top: 1px solid var(--border-strong);
-      border-radius: 16px 16px 0 0;
-      transform: translateY(104%);
+      height: auto;
+      border: none;
+      border-radius: 0;
+      box-shadow: none;
+      background: var(--bg-primary);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      transform: none !important;
+      transition: none;
+      display: none;
     }
-    .drawer-right.open {
-      transform: translateY(0);
+
+    body[data-mode="paired"] .drawer-left.open,
+    body[data-mode="paired"] .drawer-right.open {
+      display: flex;
     }
+
+    body[data-mode="paired"].keyboard-open .drawer-right.open,
+    body[data-mode="paired"].keyboard-open .drawer-left.open {
+      bottom: 0;
+    }
+
+    body[data-mode="paired"] #closePagesBtn,
+    body[data-mode="paired"] #closeAskBtn {
+      display: none;
+    }
+
+    .drawer-head {
+      padding: 10px 14px;
+    }
+
+    .drawer-foot {
+      padding-bottom: 10px;
+    }
+
+    /* Single-row horizontally scrollable peer pills — zero wasted vertical space */
+    .peer-picker {
+      padding: 8px 12px;
+      gap: 5px;
+    }
+
+    .peer-pills {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+      padding-bottom: 1px;
+    }
+
+    .peer-pills::-webkit-scrollbar { display: none; }
+
+    .peer-pill {
+      flex-shrink: 0;
+      padding: 5px 9px;
+      font-size: 12px;
+    }
+
+    .peer-hint {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 11.5px;
+    }
+
+    .ask-thread {
+      padding: 12px 12px;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .pages-list {
+      -webkit-overflow-scrolling: touch;
+      padding: 8px 10px;
+    }
+
+    .page-row-main {
+      padding: 11px 10px;
+    }
+
+    .page-row-title {
+      font-size: 15px;
+    }
+
+    .msg-user,
+    .msg-body {
+      font-size: 15px;
+      line-height: 1.55;
+    }
+
+    /* 16px input font size prevents iOS Safari / PWA auto-zoom on focus! */
+    .ask-input,
+    .pages-search,
+    .text-input {
+      font-size: 16px;
+    }
+
+    .ask-composer {
+      padding: 8px 10px;
+      padding-bottom: 8px;
+    }
+
+    .ask-composer .btn-accent {
+      height: 40px;
+      padding: 0 15px;
+      border-radius: var(--radius-md);
+      font-size: 14px;
+    }
+
+    body.keyboard-open .ask-composer {
+      padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+    }
+
     .card {
       padding: 24px 20px;
     }
@@ -1238,6 +1434,7 @@
   <!-- Razor-Thin Collapsible Top Bar -->
   <header class="topbar" id="topbar">
     <div class="bar-left">
+      <button class="btn btn-ghost mobile-back-btn" id="mobileBackBtn" hidden aria-label="Back to pages">← Pages</button>
       <span class="wordmark" aria-label="Syke">Syke<span class="wordmark-dot">.</span></span>
       <span class="bar-sep" id="barSep" hidden></span>
       <div class="page-heading" id="pageHeading" hidden>
@@ -1493,6 +1690,18 @@
     <span>External link: <a id="toastHref" href="#" target="_blank" rel="noopener noreferrer"></a></span>
     <button class="btn" id="toastClose">Close</button>
   </div>
+
+  <!-- Minimal 2-Tab Phone Bottom Bar (Paired Mode & <=720px Only) -->
+  <nav class="mobile-tabbar" id="mobileTabbar" hidden aria-label="Primary navigation">
+    <button class="mobile-tab" id="mobileTabPages" aria-label="Saved pages">
+      <span>Pages</span>
+      <span class="count-chip" id="pagesCountChipMob">0</span>
+    </button>
+    <button class="mobile-tab" id="mobileTabAsk" aria-label="Ask Syke">
+      <span class="dot" id="askLiveDotMob"></span>
+      <span>Ask</span>
+    </button>
+  </nav>
 
   <script type="module" src="./app.js"></script>
 </body>

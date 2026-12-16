@@ -313,6 +313,7 @@ export class BrowserRelaySocket {
     this._reconnectTimer = null;
     this._reconnectDelayMs = 2000;
     this._keepaliveTimer = null;
+    this.lastActivityMs = Date.now();
   }
 
   _prunePendingEvents() {
@@ -399,6 +400,7 @@ export class BrowserRelaySocket {
           return;
         }
         this._reconnectDelayMs = 2000;
+        this.lastActivityMs = Date.now();
         this._startKeepalive();
         this._emitStatus("connected");
         resolve(this);
@@ -421,6 +423,7 @@ export class BrowserRelaySocket {
         }
       };
       ws.onmessage = (ev) => {
+        this.lastActivityMs = Date.now();
         let msg;
         try {
           msg = JSON.parse(ev.data);
@@ -498,6 +501,32 @@ export class BrowserRelaySocket {
 
   async ensureConnected(timeoutMs = 6000) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return this;
+    await this.connect(timeoutMs);
+    return this;
+  }
+
+  async reconnectNow(timeoutMs = 6000) {
+    // Force-tear down any stale/zombie socket (common on iOS PWAs after backgrounding)
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    const oldWs = this.ws;
+    this.ws = null;
+    this._connecting = null;
+    this.authed = false;
+    this._authEventIds.clear();
+    this._inflightChallenges.clear();
+    this._authedChallenge = null;
+    if (oldWs) {
+      try {
+        oldWs.onopen = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        oldWs.onmessage = null;
+        oldWs.close();
+      } catch {}
+    }
     await this.connect(timeoutMs);
     return this;
   }

@@ -39,6 +39,7 @@ const THEME_KEY = "syke_viewer_theme";
 
 // --- DOM References ---
 const themeColorMeta = document.getElementById("themeColorMeta");
+const mobileBackBtn = document.getElementById("mobileBackBtn");
 const barSep = document.getElementById("barSep");
 const pageHeading = document.getElementById("pageHeading");
 const pageTitle = document.getElementById("pageTitle");
@@ -118,6 +119,12 @@ const linkToast = document.getElementById("linkToast");
 const toastHref = document.getElementById("toastHref");
 const toastClose = document.getElementById("toastClose");
 
+const mobileTabbar = document.getElementById("mobileTabbar");
+const mobileTabPages = document.getElementById("mobileTabPages");
+const mobileTabAsk = document.getElementById("mobileTabAsk");
+const pagesCountChipMob = document.getElementById("pagesCountChipMob");
+const askLiveDotMob = document.getElementById("askLiveDotMob");
+
 // --- Application State ---
 let appMode = "home"; // "home" | "pair" | "handoff" | "friend" | "paired"
 let sessionGen = 0;
@@ -144,12 +151,58 @@ let activePingBatch = new Map(); // pingId -> { sentAtMs, targetPk }
 let selectedPeerKey = "auto"; // "auto" | pubkey
 
 let askMessages = [];
-let attachPageContext = true;
+let attachPageContext = false;
 let activeAskTimers = new Map(); // reqId -> timeoutId
 let pendingPairCode = null;
 let currentBuildSha = "";
 let qrStream = null;
 let qrScanTimer = null;
+let lastHiddenAtMs = 0;
+
+const ACK_TIMEOUT_MS = 10_000;
+const WORKING_TIMEOUT_MS = 180_000;
+
+function isMobileViewport() {
+  return window.matchMedia && window.matchMedia("(max-width: 720px)").matches;
+}
+
+function setMobileView(view) {
+  const clean = view === "pages" || view === "ask" ? view : "reader";
+  document.body.dataset.mobileView = clean;
+  if (mobileTabPages) {
+    mobileTabPages.classList.toggle("active", clean === "pages" || clean === "reader");
+  }
+  if (mobileTabAsk) {
+    mobileTabAsk.classList.toggle("active", clean === "ask");
+  }
+  if (mobileBackBtn) {
+    mobileBackBtn.hidden = !(appMode === "paired" && clean === "reader" && isMobileViewport());
+  }
+}
+
+// Keep iOS PWA viewport height & keyboard docking crisp without layout jumps
+function syncMobileViewportHeight() {
+  if (!isMobileViewport()) {
+    document.documentElement.style.removeProperty("--app-h");
+    document.body.classList.remove("keyboard-open");
+    return;
+  }
+  const vv = window.visualViewport;
+  if (vv) {
+    document.documentElement.style.setProperty("--app-h", `${Math.round(vv.height)}px`);
+    const keyboardLikely = window.innerHeight - vv.height > 120;
+    document.body.classList.toggle("keyboard-open", keyboardLikely);
+  }
+}
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncMobileViewportHeight);
+  window.visualViewport.addEventListener("scroll", syncMobileViewportHeight);
+}
+window.addEventListener("resize", () => {
+  syncMobileViewportHeight();
+  setMobileView(document.body.dataset.mobileView || "reader");
+});
 
 // --- Theme Management (Night Midnight Void / Day Science-Book Paper) ---
 
@@ -229,10 +282,10 @@ function formatAge(unixSec) {
   const ts = Number(unixSec || 0);
   if (!ts) return "";
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  if (diff < 45) return "just now";
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
+  if (diff < 45) return "now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  return `${Math.floor(diff / 86400)}d`;
 }
 
 function formatClock(unixSec) {
@@ -477,6 +530,13 @@ function setAppMode(mode) {
   askDrawerBtn.hidden = !isPaired;
   pagesDrawer.hidden = !isPaired;
   askDrawer.hidden = !isPaired;
+  if (mobileTabbar) mobileTabbar.hidden = !isPaired;
+  if (mobileBackBtn) mobileBackBtn.hidden = true;
+  if (isPaired) {
+    setMobileView(document.body.dataset.mobileView || "reader");
+  } else {
+    delete document.body.dataset.mobileView;
+  }
 
   friendTrustBtn.hidden = !isFriend;
   copyShareLinkBtn.hidden = !isFriend;
@@ -655,6 +715,7 @@ function closeAllOverlays() {
   askDrawerBtn.setAttribute("aria-expanded", "false");
   trustPopover.hidden = true;
   friendTrustBtn.setAttribute("aria-expanded", "false");
+  if (appMode === "paired") setMobileView("reader");
 }
 
 function togglePagesDrawer(forceOpen = null) {
@@ -666,7 +727,8 @@ function togglePagesDrawer(forceOpen = null) {
     drawerScrim.classList.add("open");
     pagesDrawerBtn.classList.add("btn-active");
     pagesDrawerBtn.setAttribute("aria-expanded", "true");
-    pagesFilterInput.focus();
+    setMobileView("pages");
+    if (!isMobileViewport()) pagesFilterInput.focus();
   }
 }
 
@@ -679,11 +741,12 @@ function toggleAskDrawer(forceOpen = null) {
     drawerScrim.classList.add("open");
     askDrawerBtn.classList.add("btn-active");
     askDrawerBtn.setAttribute("aria-expanded", "true");
+    setMobileView("ask");
     renderPeerPicker();
     renderAskContextChip();
     renderAskThread();
     probeAllMacPeers();
-    askInput.focus();
+    if (!isMobileViewport()) askInput.focus();
   }
 }
 
@@ -692,6 +755,22 @@ askDrawerBtn.addEventListener("click", () => toggleAskDrawer());
 closePagesBtn.addEventListener("click", closeAllOverlays);
 closeAskBtn.addEventListener("click", closeAllOverlays);
 drawerScrim.addEventListener("click", closeAllOverlays);
+
+if (mobileBackBtn) {
+  mobileBackBtn.addEventListener("click", () => togglePagesDrawer(true));
+}
+if (mobileTabPages) {
+  mobileTabPages.addEventListener("click", () => {
+    if (document.body.dataset.mobileView === "pages" && activeCard) {
+      closeAllOverlays();
+    } else {
+      togglePagesDrawer(true);
+    }
+  });
+}
+if (mobileTabAsk) {
+  mobileTabAsk.addEventListener("click", () => toggleAskDrawer(true));
+}
 
 hideChromeBtn.addEventListener("click", () => {
   closeAllOverlays();
@@ -773,6 +852,7 @@ function renderPagesList() {
   const now = Math.floor(Date.now() / 1000);
   const activeCards = savedPages.filter((c) => !c.expires_at || Number(c.expires_at) > now);
   pagesCountChip.textContent = String(activeCards.length);
+  if (pagesCountChipMob) pagesCountChipMob.textContent = String(activeCards.length);
 
   const query = (pagesFilterInput.value || "").trim().toLowerCase();
   const filtered = query
@@ -930,7 +1010,9 @@ function pickAutoTargetPeer() {
 function updateLiveDotIndicator() {
   const peers = getAskableMacPeers();
   const anyAwake = peers.some((p) => isPeerAwake(p.pubkey));
-  askLiveDot.className = anyAwake ? "dot dot-live" : "dot";
+  const cls = anyAwake ? "dot dot-live" : "dot";
+  askLiveDot.className = cls;
+  if (askLiveDotMob) askLiveDotMob.className = cls;
 }
 
 function updatePairedFootMeta() {
@@ -1033,8 +1115,14 @@ async function probeAllMacPeers() {
   }, 2100);
 }
 
-pingPeersBtn.addEventListener("click", () => {
+pingPeersBtn.addEventListener("click", async () => {
   peerHint.textContent = "Pinging your Macs…";
+  if (reconnectPairedFn) {
+    try {
+      await reconnectPairedFn({ forceReconnect: true });
+      return;
+    } catch {}
+  }
   probeAllMacPeers();
 });
 
@@ -1047,11 +1135,10 @@ function renderAskContextChip() {
   }
   contextChipRow.hidden = false;
   const title = activeCard.title || "Untitled";
-  const machine = activeCard.source_machine || "Mac";
   contextChipLabel.textContent = attachPageContext
-    ? `Page context: "${title}" (${machine})`
-    : `Page context off ("${title}")`;
-  contextToggleBtn.textContent = attachPageContext ? "Attached" : "Off";
+    ? `Page attached: "${title}"`
+    : `Open page: "${title}"`;
+  contextToggleBtn.textContent = attachPageContext ? "Attached ✓" : "+ Attach";
   contextToggleBtn.classList.toggle("btn-active", attachPageContext);
 }
 
@@ -1133,6 +1220,22 @@ function renderAskThread() {
         renderSafeMarkdown(body, item.text || "");
         card.appendChild(body);
       }
+
+      if ((item.status === "error" || item.status === "queued") && item.question) {
+        const retryRow = document.createElement("div");
+        retryRow.className = "msg-retry-row";
+        const retryBtn = document.createElement("button");
+        retryBtn.className = "btn";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", () => {
+          sendRemoteAsk({
+            overrideText: item.question,
+            overrideTargetPubkey: item.targetPubkey || null,
+          });
+        });
+        retryRow.appendChild(retryBtn);
+        card.appendChild(retryRow);
+      }
       wrap.appendChild(card);
     }
     askThread.appendChild(wrap);
@@ -1146,23 +1249,81 @@ clearAskBtn.addEventListener("click", async () => {
   renderAskThread();
 });
 
-async function sendRemoteAsk() {
+function buildConversationHistory(maxTurns = 10, maxTurnChars = 900, maxTotalChars = 5500) {
+  const turns = [];
+  for (const m of askMessages) {
+    if (!m || !m.text) continue;
+    if (m.role === "user") {
+      turns.push({ role: "user", text: String(m.text).trim() });
+    } else if (m.role === "syke" && m.status === "done") {
+      turns.push({
+        role: "syke",
+        machine: String(m.machine || ""),
+        text: String(m.text).trim(),
+      });
+    }
+  }
+  const recent = turns.slice(-maxTurns);
+  const bounded = [];
+  let total = 0;
+  for (const t of recent) {
+    let text = t.text;
+    if (text.length > maxTurnChars) text = `${text.slice(0, maxTurnChars).trimEnd()}…`;
+    if (total + text.length > maxTotalChars) {
+      const rem = maxTotalChars - total;
+      if (rem < 80) break;
+      text = `${text.slice(0, rem).trimEnd()}…`;
+    }
+    const item = { role: t.role, text };
+    if (t.machine) item.machine = t.machine;
+    bounded.push(item);
+    total += text.length;
+  }
+  return bounded;
+}
+
+function scheduleWorkingDeadline(reqId, machineName) {
+  if (activeAskTimers.has(reqId)) {
+    clearTimeout(activeAskTimers.get(reqId));
+    activeAskTimers.delete(reqId);
+  }
+  const timer = setTimeout(async () => {
+    activeAskTimers.delete(reqId);
+    const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
+    if (entry && entry.status === "working") {
+      entry.status = "error";
+      entry.text = `No reply from ${machineName} after 3 minutes — it may have slept or restarted.`;
+      await saveAskThread(askMessages);
+      renderAskThread();
+    }
+  }, WORKING_TIMEOUT_MS);
+  activeAskTimers.set(reqId, timer);
+}
+
+async function sendRemoteAsk({ overrideText = null, overrideTargetPubkey = null } = {}) {
   if (!activeSocket || !pairedDevice) return;
-  const q = askInput.value.trim();
+  const q = overrideText !== null ? String(overrideText).trim() : askInput.value.trim();
   if (!q) return;
 
   const peers = getAskableMacPeers();
   const target =
-    selectedPeerKey === "auto"
-      ? pickAutoTargetPeer()
-      : peers.find((p) => p.pubkey === selectedPeerKey) || null;
+    overrideTargetPubkey
+      ? peers.find((p) => p.pubkey === overrideTargetPubkey) || pickAutoTargetPeer()
+      : selectedPeerKey === "auto"
+        ? pickAutoTargetPeer()
+        : peers.find((p) => p.pubkey === selectedPeerKey) || null;
   if (!target) {
     peerHint.textContent = "No linked Mac available to answer.";
     return;
   }
 
-  askInput.value = "";
-  askInput.style.height = "auto";
+  // Capture prior conversation BEFORE pushing the new user turn
+  const conversation = buildConversationHistory();
+
+  if (overrideText === null) {
+    askInput.value = "";
+    askInput.style.height = "auto";
+  }
   const reqId = crypto.randomUUID ? crypto.randomUUID() : `ask-${Date.now()}`;
   const nowSec = Math.floor(Date.now() / 1000);
 
@@ -1171,6 +1332,8 @@ async function sendRemoteAsk() {
     id: reqId,
     role: "syke",
     machine: target.name,
+    targetPubkey: target.pubkey,
+    question: q,
     status: "working",
     statusText: `Encrypted → waiting for ${target.name}…`,
     text: "",
@@ -1194,6 +1357,9 @@ async function sendRemoteAsk() {
       },
     },
   };
+  if (conversation.length) {
+    payload.conversation = conversation;
+  }
   if (attachPageContext && activeCard) {
     payload.page_context = {
       page_id: cardKey(activeCard),
@@ -1203,7 +1369,7 @@ async function sendRemoteAsk() {
     };
   }
 
-  // If no working ACK arrives within 8 seconds, calmly mark queued instead of infinite spinner
+  // If no working ACK arrives within 10 seconds, calmly mark queued (with Retry button)
   const ackTimer = setTimeout(async () => {
     const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
     if (entry && entry.status === "working" && !entry.acked) {
@@ -1212,26 +1378,59 @@ async function sendRemoteAsk() {
       await saveAskThread(askMessages);
       renderAskThread();
     }
-  }, 8000);
+  }, ACK_TIMEOUT_MS);
   activeAskTimers.set(reqId, ackTimer);
 
   try {
-    await activeSocket.ensureConnected();
+    const staleSocket =
+      !activeSocket.ws ||
+      activeSocket.ws.readyState !== WebSocket.OPEN ||
+      Date.now() - Number(activeSocket.lastActivityMs || 0) > 45_000;
+    if (staleSocket && reconnectPairedFn) {
+      await reconnectPairedFn({ forceReconnect: true });
+    } else {
+      await activeSocket.ensureConnected();
+    }
     wrapAndSendEnvelope(activeSocket, pairedDevice, target.pubkey, "task/request", payload, 3600);
   } catch (err) {
+    // One clean reconnect retry in case iOS silently dropped the underlying TCP socket
+    try {
+      if (reconnectPairedFn) {
+        await reconnectPairedFn({ forceReconnect: true });
+        wrapAndSendEnvelope(activeSocket, pairedDevice, target.pubkey, "task/request", payload, 3600);
+        return;
+      }
+    } catch {}
     clearTimeout(ackTimer);
     activeAskTimers.delete(reqId);
     const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
     if (entry) {
       entry.status = "error";
-      entry.text = `Could not reach your relay (${err.message || err}). Try again once back online.`;
+      entry.text = `Could not reach your relay (${err.message || err}). Tap Retry once back online.`;
       await saveAskThread(askMessages);
       renderAskThread();
     }
   }
 }
 
-askSendBtn.addEventListener("click", sendRemoteAsk);
+askSendBtn.addEventListener("click", () => sendRemoteAsk());
+askInput.addEventListener("focus", () => {
+  if (isMobileViewport()) {
+    document.body.classList.add("keyboard-open");
+    setTimeout(() => {
+      syncMobileViewportHeight();
+      askThread.scrollTop = askThread.scrollHeight;
+    }, 120);
+  }
+});
+askInput.addEventListener("blur", () => {
+  setTimeout(() => {
+    if (document.activeElement !== askInput) {
+      document.body.classList.remove("keyboard-open");
+      syncMobileViewportHeight();
+    }
+  }, 80);
+});
 askInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
@@ -1326,6 +1525,28 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
   savedPages = await loadCachedCards();
   askMessages = await loadAskThread();
   if (mySession !== sessionGen) return;
+
+  // Sweep stale unfinished spinners from prior sessions (>3m old) into clean retryable errors
+  const nowSecBoot = Math.floor(Date.now() / 1000);
+  let sweptStale = false;
+  for (let i = 0; i < askMessages.length; i += 1) {
+    const m = askMessages[i];
+    if (
+      m &&
+      m.role === "syke" &&
+      (m.status === "working" || m.status === "queued") &&
+      nowSecBoot - Number(m.ts || 0) > Math.floor(WORKING_TIMEOUT_MS / 1000)
+    ) {
+      if (!m.question && i > 0 && askMessages[i - 1] && askMessages[i - 1].role === "user") {
+        m.question = askMessages[i - 1].text;
+      }
+      m.status = "error";
+      m.text = `No reply received from ${m.machine || "Mac"} — tap Retry to ask again.`;
+      sweptStale = true;
+    }
+  }
+  if (sweptStale) await saveAskThread(askMessages);
+  syncMobileViewportHeight();
 
   if (handleSelfRevokedIfNeeded(device, mySession)) return;
 
@@ -1595,10 +1816,7 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
           entry.machine = payload.machine || entry.machine;
           entry.statusText =
             (payload.status && payload.status.message) || `${entry.machine} is thinking…`;
-          if (activeAskTimers.has(reqId)) {
-            clearTimeout(activeAskTimers.get(reqId));
-            activeAskTimers.delete(reqId);
-          }
+          scheduleWorkingDeadline(reqId, entry.machine || "Mac");
           await saveAskThread(askMessages);
           renderAskThread();
         }
@@ -1643,10 +1861,14 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
     msgChain = msgChain.then(() => handleRelayMessage(msg)).catch(() => {});
   });
 
-  const connectAndSubscribe = async () => {
+  const connectAndSubscribe = async ({ forceReconnect = false } = {}) => {
     if (mySession !== sessionGen || activeSocket !== sock) return;
     try {
-      await sock.ensureConnected();
+      if (forceReconnect) {
+        await sock.reconnectNow();
+      } else {
+        await sock.ensureConnected();
+      }
       if (mySession !== sessionGen || activeSocket !== sock) return;
       inboxSubscribed = false;
       sock.subscribe("syke-control", controlFilter());
@@ -1664,13 +1886,23 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
 
 // Single module-level visibility/online hooks (no listener stacking across mode transitions!)
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    lastHiddenAtMs = Date.now();
+    return;
+  }
   if (document.visibilityState === "visible" && appMode === "paired" && reconnectPairedFn) {
-    reconnectPairedFn();
+    const hiddenMs = lastHiddenAtMs ? Date.now() - lastHiddenAtMs : 0;
+    const stale =
+      hiddenMs > 5000 ||
+      !activeSocket ||
+      !activeSocket.ws ||
+      Date.now() - Number(activeSocket.lastActivityMs || 0) > 30_000;
+    reconnectPairedFn({ forceReconnect: stale });
   }
 });
 window.addEventListener("online", () => {
   if (appMode === "paired" && reconnectPairedFn) {
-    reconnectPairedFn();
+    reconnectPairedFn({ forceReconnect: true });
   }
 });
 
@@ -1678,7 +1910,7 @@ syncPagesBtn.addEventListener("click", async () => {
   if (appMode !== "paired" || !reconnectPairedFn) return;
   syncPagesBtn.textContent = "Syncing…";
   try {
-    await reconnectPairedFn();
+    await reconnectPairedFn({ forceReconnect: true });
   } catch {}
   setTimeout(() => {
     syncPagesBtn.textContent = "Sync";
