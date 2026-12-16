@@ -195,45 +195,88 @@ export async function saveCachedCards(cards) {
   await idbSet("saved_pages", Array.isArray(cards) ? cards : []);
 }
 
-// --- Pairing Invite Decoding & Deterministic 6-Digit Safety Code (matches Python syke/net/pairing.py) ---
+// --- Compact Binary v2 Pairing Invite (`sp2_...`) & 6-Digit Safety Code ---
 
-function b64urlDecodeUtf8(str) {
+const INVITE_PREFIX = "sp2_";
+const DEFAULT_RELAY_WS = "wss://relay.mysyke.com";
+const DEFAULT_RELAY_HTTP = "https://relay.mysyke.com";
+const FLAG_SAME_HOST = 0x01;
+const FLAG_DEFAULT_RELAY = 0x02;
+
+function b64urlDecodeBytes(str) {
   let s = str.replace(/-/g, "+").replace(/_/g, "/");
   while (s.length % 4 !== 0) s += "=";
   const bin = atob(s);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
+  return bytes;
 }
 
 export function extractInviteCodeFromInput(rawInput) {
   const raw = String(rawInput || "").trim();
   if (!raw) return "";
-  // Accept full https://view.mysyke.com/#pair=... URLs, #pair=..., or raw syke-pair-... codes
+  try {
+    if (/^https?:\/\//i.test(raw)) {
+      const u = new URL(raw);
+      const qp = (u.searchParams.get("p") || u.searchParams.get("pair") || "").trim();
+      if (qp) return qp;
+    }
+  } catch {}
   const hashIdx = raw.indexOf("#");
   if (hashIdx >= 0) {
     const frag = raw.slice(hashIdx + 1).replace(/^\//, "");
     const params = new URLSearchParams(frag);
-    const p = (params.get("pair") || "").trim();
+    const p = (params.get("pair") || params.get("p") || "").trim();
     if (p) return p;
   }
-  const match = raw.match(/syke-pair-[A-Za-z0-9_-]+/);
+  const match = raw.match(/sp2_[A-Za-z0-9_-]+/);
   return match ? match[0] : raw;
 }
 
 export function decodePairingCode(code) {
-  let clean = extractInviteCodeFromInput(code);
-  if (clean.startsWith("syke-pair-")) clean = clean.slice("syke-pair-".length);
-  const data = JSON.parse(b64urlDecodeUtf8(clean));
-  if (!data || data.v !== 1) throw new Error("Unsupported pairing code");
+  const clean = extractInviteCodeFromInput(code);
+  if (!clean.startsWith(INVITE_PREFIX)) {
+    throw new Error("Invalid pairing code (scan a fresh QR from `syke peers pair --browser`)");
+  }
+  const buf = b64urlDecodeBytes(clean.slice(INVITE_PREFIX.length));
+  if (buf.length < 47 || buf[0] !== 2) {
+    throw new Error("Unsupported or incomplete pairing code");
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const dec = new TextDecoder();
+  const flags = buf[1];
+  const expiresAt = view.getUint32(2, false);
+  const nonce = bytesToHex(buf.slice(6, 14));
+  const ownerPubkey = bytesToHex(buf.slice(14, 46));
+  let pos = 46;
+  let hostPubkey = ownerPubkey;
+  if (!(flags & FLAG_SAME_HOST)) {
+    if (buf.length < pos + 32) throw new Error("Incomplete pairing code");
+    hostPubkey = bytesToHex(buf.slice(pos, pos + 32));
+    pos += 32;
+  }
+  if (buf.length < pos + 1) throw new Error("Incomplete pairing code");
+  const nameLen = buf[pos++];
+  const hostName = dec.decode(buf.slice(pos, pos + nameLen)) || "syke-host";
+  pos += nameLen;
+
+  let relayWs = DEFAULT_RELAY_WS;
+  let relayHttp = DEFAULT_RELAY_HTTP;
+  if (!(flags & FLAG_DEFAULT_RELAY)) {
+    const wsLen = buf[pos++];
+    relayWs = dec.decode(buf.slice(pos, pos + wsLen));
+    pos += wsLen;
+    const httpLen = buf[pos++];
+    relayHttp = dec.decode(buf.slice(pos, pos + httpLen));
+  }
   return {
-    ownerPubkey: String(data.o).toLowerCase(),
-    hostPubkey: String(data.h).toLowerCase(),
-    hostName: String(data.n || "syke-host"),
-    relayWs: String(data.w),
-    relayHttp: String(data.r),
-    nonce: String(data.x),
-    expiresAt: Number(data.e),
+    ownerPubkey: ownerPubkey.toLowerCase(),
+    hostPubkey: hostPubkey.toLowerCase(),
+    hostName,
+    relayWs,
+    relayHttp,
+    nonce: nonce.toLowerCase(),
+    expiresAt,
   };
 }
 

@@ -1,7 +1,6 @@
 {
   "name": "Syke",
   "short_name": "Syke",
-  "start_url": "/#/pages",
   "display": "standalone",
   "background_color": "#050A14",
   "theme_color": "#050A14",

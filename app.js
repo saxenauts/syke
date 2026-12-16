@@ -65,6 +65,7 @@ const sasBox = document.getElementById("sasBox");
 const sasLabel = document.getElementById("sasLabel");
 const sasCode = document.getElementById("sasCode");
 const iosGuideBox = document.getElementById("iosGuideBox");
+const iosStep2Text = document.getElementById("iosStep2Text");
 const pairInSafariAnywayBtn = document.getElementById("pairInSafariAnywayBtn");
 const qrCtaBox = document.getElementById("qrCtaBox");
 const startQrScanBtn = document.getElementById("startQrScanBtn");
@@ -188,16 +189,17 @@ themeToggleBtn.addEventListener("click", () => {
 
 // --- Utility Helpers ---
 
-function parseHashParams(rawHash) {
+function parseHashParams(rawHash, rawSearch = window.location.search) {
   const clean = (rawHash || "").replace(/^#\/?/, "");
-  const params = new URLSearchParams(clean);
+  const hParams = new URLSearchParams(clean);
+  const qParams = new URLSearchParams(rawSearch || "");
   return {
     raw: clean,
-    b: (params.get("b") || "").trim().toLowerCase(),
-    r: (params.get("r") || "").trim(),
-    k: (params.get("k") || "").trim(),
-    pair: (params.get("pair") || "").trim(),
-    page: (params.get("page") || "").trim(),
+    b: (hParams.get("b") || "").trim().toLowerCase(),
+    r: (hParams.get("r") || "").trim(),
+    k: (hParams.get("k") || "").trim(),
+    pair: (hParams.get("pair") || qParams.get("p") || qParams.get("pair") || "").trim(),
+    page: (hParams.get("page") || qParams.get("page") || "").trim(),
   };
 }
 
@@ -1715,34 +1717,81 @@ async function startQrScanner() {
 
   try {
     qrStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: "environment" } },
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 1280 },
+      },
       audio: false,
     });
+    qrVideo.setAttribute("playsinline", "");
+    qrVideo.setAttribute("webkit-playsinline", "");
+    qrVideo.muted = true;
     qrVideo.srcObject = qrStream;
     await qrVideo.play();
     qrScanStatus.textContent = "Point at the QR code on your Mac…";
 
     const ctx = qrCanvas.getContext("2d", { willReadFrequently: true });
-    qrScanTimer = setInterval(() => {
-      if (!qrStream || qrVideo.readyState < 2 || !qrVideo.videoWidth) return;
-      const vw = qrVideo.videoWidth;
-      const vh = qrVideo.videoHeight;
-      const scale = Math.min(1, 640 / Math.max(vw, vh));
-      const w = Math.max(1, Math.floor(vw * scale));
-      const h = Math.max(1, Math.floor(vh * scale));
-      qrCanvas.width = w;
-      qrCanvas.height = h;
-      ctx.drawImage(qrVideo, 0, 0, w, h);
-      const imgData = ctx.getImageData(0, 0, w, h);
-      const found = jsQR(imgData.data, w, h, { inversionAttempts: "attemptBoth" });
-      if (found && found.data) {
-        const candidate = extractInviteCodeFromInput(found.data);
-        if (candidate && candidate.startsWith("syke-pair-")) {
-          stopQrScanner();
-          executePairing(candidate);
-        } else {
-          qrScanStatus.textContent = "Not a Syke pairing QR — point at your Mac screen…";
+    const nativeDetector =
+      typeof window.BarcodeDetector === "function"
+        ? new window.BarcodeDetector({ formats: ["qr_code"] })
+        : null;
+    let tick = 0;
+    let scanningBusy = false;
+
+    const handleDecodedText = (rawText) => {
+      const candidate = extractInviteCodeFromInput(rawText);
+      if (candidate && candidate.startsWith("sp2_")) {
+        stopQrScanner();
+        executePairing(candidate);
+        return true;
+      }
+      qrScanStatus.textContent = "Not a Syke pairing QR — point at your Mac screen…";
+      return false;
+    };
+
+    qrScanTimer = setInterval(async () => {
+      if (!qrStream || scanningBusy || qrVideo.readyState < 2 || !qrVideo.videoWidth) return;
+      scanningBusy = true;
+      tick += 1;
+      try {
+        // 1. Try hardware-accelerated native BarcodeDetector first when available
+        if (nativeDetector) {
+          try {
+            const codes = await nativeDetector.detect(qrVideo);
+            for (const c of codes) {
+              if (c && c.rawValue && handleDecodedText(c.rawValue)) return;
+            }
+          } catch {}
         }
+
+        // 2. Alternate high-res center reticle crop (up to 960x960) & full frame for jsQR!
+        const vw = qrVideo.videoWidth;
+        const vh = qrVideo.videoHeight;
+        let sx = 0;
+        let sy = 0;
+        let sw = vw;
+        let sh = vh;
+        if (tick % 2 === 1) {
+          const side = Math.floor(Math.min(vw, vh) * 0.72);
+          sx = Math.floor((vw - side) / 2);
+          sy = Math.floor((vh - side) / 2);
+          sw = side;
+          sh = side;
+        }
+        const scale = Math.min(1, 960 / Math.max(sw, sh));
+        const w = Math.max(1, Math.floor(sw * scale));
+        const h = Math.max(1, Math.floor(sh * scale));
+        qrCanvas.width = w;
+        qrCanvas.height = h;
+        ctx.drawImage(qrVideo, sx, sy, sw, sh, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const found = jsQR(imgData.data, w, h, { inversionAttempts: "attemptBoth" });
+        if (found && found.data) {
+          handleDecodedText(found.data);
+        }
+      } finally {
+        scanningBusy = false;
       }
     }, 110);
   } catch (err) {
@@ -1798,7 +1847,7 @@ async function executePairing(rawInvite) {
       });
     });
     sasBox.hidden = true;
-    replaceHashSilently("#/pages");
+    replaceHashSilently(`${window.location.pathname}#/pages`);
     await activatePairedViewer(paired);
   } catch (err) {
     hideAllCardSubBoxes();
@@ -2019,37 +2068,55 @@ async function boot() {
     return;
   }
 
-  // Mode 2: Direct QR Scan Link (`#pair=...`)
-  if (parsed.pair) {
-    pendingPairCode = extractInviteCodeFromInput(parsed.pair);
-    if (isIPadOrIOS && !isStandalone) {
-      // Zero copy-paste: guide Add to Home Screen, then scan the QR still showing on Mac!
-      setAppMode("pair");
-      hideAllCardSubBoxes();
-      iosGuideBox.hidden = false;
-      pairInSafariAnywayBtn.textContent = "Or pair temporarily in Safari";
-      showCard({
-        eyebrow: "iOS Home Screen Setup",
-        dotState: "live",
-        heading: "Add Syke to your Home Screen.",
-        body: "iOS gives Home Screen apps their own permanent storage, separate from Safari tabs. No copy-pasting needed — just scan the same QR after adding.",
-      });
-      return;
-    }
-    await executePairing(pendingPairCode);
-    return;
-  }
-
-  // Mode 3: Already-Paired Device (supports `#page=<id>`, `#/pages`, or bare `/`)
+  // Mode 2: Already-Paired Device FIRST!
+  // Crucial for 1-scan iOS Home Screen handoff: if the saved Home Screen bookmark carries an old `?p=...`,
+  // an already-paired device ignores `?p=...`, cleans the URL, and opens straight into saved pages!
   try {
     const existing = await loadPairedDevice();
     if (mySession !== sessionGen) return;
     if (existing) {
+      if (window.location.search) {
+        replaceHashSilently(
+          parsed.page
+            ? `${window.location.pathname}#page=${encodeURIComponent(parsed.page)}`
+            : `${window.location.pathname}#/pages`
+        );
+      }
       await activatePairedViewer(existing, { requestedPageId: parsed.page || null, mySession });
       return;
     }
   } catch {}
   if (mySession !== sessionGen) return;
+
+  // Mode 3: Direct QR Scan Link (`?p=sp2_...` or `#pair=sp2_...`)
+  if (parsed.pair) {
+    pendingPairCode = extractInviteCodeFromInput(parsed.pair);
+    if (isIPadOrIOS && !isStandalone) {
+      // 1-scan handoff: keep `?p=...` in URL so iOS "Add to Home Screen" saves it and auto-pairs on open!
+      setAppMode("pair");
+      hideAllCardSubBoxes();
+      iosGuideBox.hidden = false;
+      iosStep2Text.textContent = "";
+      appendInlineFormatted(
+        iosStep2Text,
+        "Open the **Syke** icon on your Home Screen — it pairs automatically with no second scan."
+      );
+      pairInSafariAnywayBtn.textContent = "Or pair temporarily in Safari";
+      showCard({
+        eyebrow: "One step left",
+        dotState: "live",
+        heading: "Add Syke to your Home Screen.",
+        body: "Tap Share → Add to Home Screen, then open the Syke icon. Your pairing code comes with it automatically.",
+      });
+      return;
+    }
+    // Standalone Home Screen app (or desktop): scrub `?p=...` from URL and connect immediately!
+    if (window.location.search) {
+      replaceHashSilently(`${window.location.pathname}#/pages`);
+    }
+    await executePairing(pendingPairCode);
+    return;
+  }
 
   // Mode 4: Unlinked `#page=<id>` Handoff
   if (parsed.page) {
@@ -2074,6 +2141,11 @@ async function boot() {
   if (isIPadOrIOS && !isStandalone) {
     pendingPairCode = null;
     iosGuideBox.hidden = false;
+    iosStep2Text.textContent = "";
+    appendInlineFormatted(
+      iosStep2Text,
+      "Open the **Syke** icon on your Home Screen and tap **Scan QR on your Mac**."
+    );
     pairInSafariAnywayBtn.textContent = "Or scan QR in Safari temporarily";
     showCard({
       eyebrow: "Syke for iPhone & iPad",
@@ -2090,7 +2162,7 @@ async function boot() {
     eyebrow: "Private Reader",
     dotState: "live",
     heading: "Your pages, unlocked on your device.",
-    body: "Open `pair phone` in Syke on your Mac (or run `syke peers pair --browser`), then point your camera at the QR code.",
+    body: "Run `syke peers pair --browser` on your Mac, then point your camera at the QR code.",
   });
 }
 

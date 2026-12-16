@@ -1296,19 +1296,19 @@
           <div class="sas-code" id="sasCode">000-000</div>
         </div>
 
-        <!-- iOS / iPadOS Safari -> Home Screen Guided Onboarding (Zero Copy-Paste) -->
+        <!-- iOS / iPadOS Safari -> Home Screen Guided Onboarding (1-Scan Auto-Pair) -->
         <div id="iosGuideBox" hidden>
           <ol class="steps-list">
             <li class="step-item">
               <span class="step-num">1</span>
-              <span class="step-text">
-                Tap Safari's <strong>Share → Add to Home Screen</strong> so iOS keeps your Syke app linked permanently.
+              <span class="step-text" id="iosStep1Text">
+                Tap Safari's <strong>Share → Add to Home Screen</strong>.
               </span>
             </li>
             <li class="step-item">
               <span class="step-num">2</span>
-              <span class="step-text">
-                Open the <strong>Syke</strong> icon on your Home Screen and tap <strong>Scan QR on your Mac</strong>.
+              <span class="step-text" id="iosStep2Text">
+                Open the <strong>Syke</strong> icon on your Home Screen — it pairs automatically with no second scan.
               </span>
             </li>
           </ol>
@@ -1355,7 +1355,7 @@
               type="text"
               autocomplete="off"
               spellcheck="false"
-              placeholder="Paste pairing link or syke-pair-… code"
+              placeholder="Paste pairing link or sp2_… code"
             />
             <button class="btn btn-accent" id="pairSubmitBtn">Link</button>
           </div>
