@@ -1,9 +1,23 @@
 {
-  "name": "Syke Shelf",
+  "name": "Syke",
   "short_name": "Syke",
-  "start_url": "/#/shelf",
+  "start_url": "/#/pages",
   "display": "standalone",
-  "background_color": "#FAFAF8",
-  "theme_color": "#14161A",
-  "description": "Open-source zero-server encrypted viewer and personal Syke shelf."
+  "background_color": "#050A14",
+  "theme_color": "#050A14",
+  "description": "Private full-screen reader for your Syke pages and machines.",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
 }

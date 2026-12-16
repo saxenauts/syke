@@ -1,67 +1,183 @@
-// Syke Open-Source Static Viewer + Paired Device Pages + Remote E2EE Talk to Syke.
-// Zero runtime CDNs. Decrypts locally via WebCrypto and renders inside an isolated null-origin sandbox.
+// Syke Open-Source Full-Screen Viewer — Paired Pages, Multi-Machine Ask & Isolated Friend Links.
+// Zero runtime CDNs. Zero innerHTML. Decrypts locally via WebCrypto inside a null-origin sandbox.
 
 import {
   BrowserRelaySocket,
   canonicalMessageType,
+  cardKey,
+  extractInviteCodeFromInput,
   idbClearAll,
+  loadAskThread,
   loadCachedCards,
+  loadLastPageId,
   loadPairedDevice,
+  loadPeerRoster,
   loadRevokedPubkeys,
   loadSeenIds,
+  mergeSavedPages,
   requestPersistentStorage,
+  saveAskThread,
   saveCachedCards,
+  saveLastPageId,
+  savePeerRoster,
   saveRevokedPubkeys,
   saveSeenIds,
+  sendPeerPing,
   startBrowserPairing,
   unwrapGiftWrapEvent,
   verifyEnvelopeCert,
   verifyOwnerRevocationCert,
   verifyOwnerRosterEvent,
   wrapAndSendEnvelope,
-} from "./shelf_client.js";
+} from "./peer_client.js";
 
 const BLOB_VERSION = 0x01;
 const BLOB_AAD = new TextEncoder().encode("syke-blob-v1");
 const HEX64_RE = /^[0-9a-f]{64}$/i;
+const THEME_KEY = "syke_viewer_theme";
 
-const statusPanel = document.getElementById("statusPanel");
-const panelHeading = document.getElementById("panelHeading");
-const panelBody = document.getElementById("panelBody");
-const ipadNote = document.getElementById("ipadNote");
-const sasBox = document.getElementById("sasBox");
-const sasCode = document.getElementById("sasCode");
+// --- DOM References ---
+const themeColorMeta = document.getElementById("themeColorMeta");
+const barSep = document.getElementById("barSep");
+const pageHeading = document.getElementById("pageHeading");
 const pageTitle = document.getElementById("pageTitle");
 const pageMeta = document.getElementById("pageMeta");
-const trustBadge = document.getElementById("trustBadge");
-const statusDot = document.getElementById("statusDot");
-const copyLinkBtn = document.getElementById("copyLinkBtn");
-const unpairBtn = document.getElementById("unpairBtn");
+const pageUpdatePill = document.getElementById("pageUpdatePill");
+
+const friendTrustBtn = document.getElementById("friendTrustBtn");
+const copyShareLinkBtn = document.getElementById("copyShareLinkBtn");
+const pagesDrawerBtn = document.getElementById("pagesDrawerBtn");
+const pagesCountChip = document.getElementById("pagesCountChip");
+const askDrawerBtn = document.getElementById("askDrawerBtn");
+const askLiveDot = document.getElementById("askLiveDot");
+const themeToggleBtn = document.getElementById("themeToggleBtn");
+const hideChromeBtn = document.getElementById("hideChromeBtn");
+const restoreChromeBtn = document.getElementById("restoreChromeBtn");
+
+const cardWrap = document.getElementById("cardWrap");
+const cardDot = document.getElementById("cardDot");
+const cardEyebrowText = document.getElementById("cardEyebrowText");
+const cardHeading = document.getElementById("cardHeading");
+const cardBody = document.getElementById("cardBody");
+const cardError = document.getElementById("cardError");
+const sasBox = document.getElementById("sasBox");
+const sasLabel = document.getElementById("sasLabel");
+const sasCode = document.getElementById("sasCode");
+const ipadGuideBox = document.getElementById("ipadGuideBox");
+const copyPairCodeBtn = document.getElementById("copyPairCodeBtn");
+const pairInSafariAnywayBtn = document.getElementById("pairInSafariAnywayBtn");
+const handoffBox = document.getElementById("handoffBox");
+const copyPageHandoffBtn = document.getElementById("copyPageHandoffBtn");
+const showLinkBrowserBtn = document.getElementById("showLinkBrowserBtn");
+const pairFormBox = document.getElementById("pairFormBox");
+const pairCodeInput = document.getElementById("pairCodeInput");
+const pairSubmitBtn = document.getElementById("pairSubmitBtn");
+const howPrivateDetails = document.getElementById("howPrivateDetails");
+const buildShaCard = document.getElementById("buildShaCard");
+
 const sandboxFrame = document.getElementById("sandboxFrame");
-const shelfAside = document.getElementById("shelfAside");
-const shelfList = document.getElementById("shelfList");
-const refreshShelfBtn = document.getElementById("refreshShelfBtn");
+const drawerScrim = document.getElementById("drawerScrim");
+
+const pagesDrawer = document.getElementById("pagesDrawer");
+const syncPagesBtn = document.getElementById("syncPagesBtn");
+const closePagesBtn = document.getElementById("closePagesBtn");
+const pagesFilterInput = document.getElementById("pagesFilterInput");
+const pagesList = document.getElementById("pagesList");
+const pairedFootMeta = document.getElementById("pairedFootMeta");
+const unpairBtn = document.getElementById("unpairBtn");
+
 const askDrawer = document.getElementById("askDrawer");
-const askLog = document.getElementById("askLog");
+const pingPeersBtn = document.getElementById("pingPeersBtn");
+const clearAskBtn = document.getElementById("clearAskBtn");
+const closeAskBtn = document.getElementById("closeAskBtn");
+const peerPills = document.getElementById("peerPills");
+const peerHint = document.getElementById("peerHint");
+const contextChipRow = document.getElementById("contextChipRow");
+const contextChipLabel = document.getElementById("contextChipLabel");
+const contextToggleBtn = document.getElementById("contextToggleBtn");
+const askThread = document.getElementById("askThread");
 const askInput = document.getElementById("askInput");
 const askSendBtn = document.getElementById("askSendBtn");
+
+const trustPopover = document.getElementById("trustPopover");
+const closeTrustPopBtn = document.getElementById("closeTrustPopBtn");
+const proofSha = document.getElementById("proofSha");
+const proofRelay = document.getElementById("proofRelay");
+const proofSourceLink = document.getElementById("proofSourceLink");
+const proofCommit = document.getElementById("proofCommit");
+
 const linkToast = document.getElementById("linkToast");
 const toastHref = document.getElementById("toastHref");
 const toastClose = document.getElementById("toastClose");
-const buildSha = document.getElementById("buildSha");
 
+// --- Application State ---
+let appMode = "home"; // "home" | "pair" | "handoff" | "friend" | "paired"
+let sessionGen = 0;
+let blobReqGen = 0;
 let activeShareUrl = null;
 let pendingHtml = null;
+let pendingRenderNonce = null;
 let renderSeq = 0;
+
 let activeSocket = null;
 let pairedDevice = null;
-let shelfCards = [];
-let pendingAskRequestId = null;
-let latestAskTs = 0;
+let savedPages = [];
+let activeCard = null;
+let pendingDeepLinkPageId = null;
+let pendingUpdatedCard = null;
+let reconnectPairedFn = null;
+let pass0FallbackTimer = null;
+
 let seenEnvelopeIds = new Set();
 let revokedPubkeys = new Set();
+let peerRoster = { rosterSeq: 0, devices: {} };
+let peerLiveRttMs = new Map(); // pubkey -> { rttMs, atMs }
+let activePingBatch = new Map(); // pingId -> { sentAtMs, targetPk }
+let selectedPeerKey = "auto"; // "auto" | pubkey
 
-// --- Helpers ---
+let askMessages = [];
+let attachPageContext = true;
+let activeAskTimers = new Map(); // reqId -> timeoutId
+let pendingPairCode = null;
+let currentBuildSha = "";
+
+// --- Theme Management (Night Midnight Void / Day Science-Book Paper) ---
+
+function applyTheme(theme) {
+  const clean = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", clean);
+  if (themeColorMeta) {
+    themeColorMeta.setAttribute("content", clean === "light" ? "#FBF8EF" : "#050A14");
+  }
+  if (themeToggleBtn) {
+    themeToggleBtn.textContent = clean === "light" ? "☾" : "☀";
+    themeToggleBtn.title = clean === "light" ? "Switch to dark night theme" : "Switch to light paper theme";
+  }
+}
+
+function initTheme() {
+  let saved = null;
+  try {
+    saved = localStorage.getItem(THEME_KEY);
+  } catch {}
+  if (saved === "light" || saved === "dark") {
+    applyTheme(saved);
+    return;
+  }
+  // Dark-first Syke identity (#050A14 Midnight Void); 1-click Science-Book Day toggle in top bar
+  applyTheme("dark");
+}
+
+themeToggleBtn.addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme");
+  const next = cur === "light" ? "dark" : "light";
+  applyTheme(next);
+  try {
+    localStorage.setItem(THEME_KEY, next);
+  } catch {}
+});
+
+// --- Utility Helpers ---
 
 function parseHashParams(rawHash) {
   const clean = (rawHash || "").replace(/^#\/?/, "");
@@ -72,6 +188,7 @@ function parseHashParams(rawHash) {
     r: (params.get("r") || "").trim(),
     k: (params.get("k") || "").trim(),
     pair: (params.get("pair") || "").trim(),
+    page: (params.get("page") || "").trim(),
   };
 }
 
@@ -97,6 +214,21 @@ function toHex(buf) {
     .join("");
 }
 
+function formatAge(unixSec) {
+  const ts = Number(unixSec || 0);
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (diff < 45) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function formatClock(unixSec) {
+  const d = new Date(Number(unixSec || Math.floor(Date.now() / 1000)) * 1000);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 function normalizeRelayUrl(rParam) {
   if (!rParam) return "https://relay.mysyke.com";
   if (/^https?:\/\//i.test(rParam)) {
@@ -107,6 +239,30 @@ function normalizeRelayUrl(rParam) {
     return rParam.replace(/\/+$/, "");
   }
   return `https://${rParam.replace(/\/+$/, "")}`;
+}
+
+function hostFromUrl(urlStr) {
+  try {
+    return new URL(urlStr).host;
+  } catch {
+    return String(urlStr || "");
+  }
+}
+
+async function copyTextWithFeedback(text, btn, idleLabel, doneLabel = "Copied") {
+  try {
+    await navigator.clipboard.writeText(text);
+    if (btn) {
+      btn.textContent = doneLabel;
+      setTimeout(() => {
+        btn.textContent = idleLabel;
+      }, 1700);
+    }
+    return true;
+  } catch {
+    window.prompt("Copy this text:", text);
+    return false;
+  }
 }
 
 async function gunzipToString(bytes) {
@@ -121,17 +277,17 @@ async function decryptSykeBlob(rawBytes, expectedSha256, keyB64url) {
   const digestHex = toHex(await crypto.subtle.digest("SHA-256", rawBytes));
   if (digestHex !== expectedSha256.toLowerCase()) {
     throw new Error(
-      `Blob integrity check failed (${digestHex.slice(0, 12)} != ${expectedSha256.slice(0, 12)})`
+      `Integrity check failed (${digestHex.slice(0, 12)} != ${expectedSha256.slice(0, 12)})`
     );
   }
   const u8 = new Uint8Array(rawBytes);
-  if (u8.length < 1 + 12 + 16) throw new Error("Encrypted blob is truncated");
-  if (u8[0] !== BLOB_VERSION) throw new Error(`Unsupported blob version: ${u8[0]}`);
+  if (u8.length < 1 + 12 + 16) throw new Error("Encrypted page data is incomplete");
+  if (u8[0] !== BLOB_VERSION) throw new Error(`Unsupported page format: ${u8[0]}`);
 
   const nonce = u8.slice(1, 13);
   const ciphertext = u8.slice(13);
   const rawKey = b64urlToBytes(keyB64url);
-  if (rawKey.length !== 32) throw new Error("Invalid 256-bit unlock key length");
+  if (rawKey.length !== 32) throw new Error("Invalid unlock key");
 
   const cryptoKey = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, [
     "decrypt",
@@ -144,7 +300,7 @@ async function decryptSykeBlob(rawBytes, expectedSha256, keyB64url) {
 
   const envelope = JSON.parse(new TextDecoder().decode(plainBuf));
   if (!envelope || envelope.v !== 1 || typeof envelope.body !== "string") {
-    throw new Error("Invalid Syke blob envelope");
+    throw new Error("Invalid Syke page envelope");
   }
   const bodyBytes = b64ToBytes(envelope.body);
   const html =
@@ -161,169 +317,1097 @@ async function resolveBlobRefPayload(payload) {
   const relayUrl = normalizeRelayUrl(ref.relay_url || (pairedDevice && pairedDevice.relayHttp));
   const key = String(ref.key_b64url || "").trim();
   if (!HEX64_RE.test(sha) || !key) {
-    throw new Error("Invalid _blob_ref pointer");
+    throw new Error("Invalid overflow payload reference");
   }
   let resp = await fetch(`${relayUrl}/blob/${sha}`, { mode: "cors", credentials: "omit" });
   if (resp.status === 404) {
     resp = await fetch(`${relayUrl}/${sha}`, { mode: "cors", credentials: "omit" });
   }
   if (!resp.ok) {
-    throw new Error(`Spilled payload fetch failed (HTTP ${resp.status})`);
+    throw new Error(`Could not fetch full answer (HTTP ${resp.status})`);
   }
   const rawBuf = await resp.arrayBuffer();
   const { html: jsonText } = await decryptSykeBlob(rawBuf, sha, key);
   return JSON.parse(jsonText);
 }
 
-function showError(heading, detail) {
-  statusDot.style.background = "#B91C1C";
-  trustBadge.textContent = "Error";
-  trustBadge.style.color = "#B91C1C";
-  panelHeading.textContent = heading;
-  panelBody.textContent = "";
-  const errSpan = document.createElement("span");
-  errSpan.className = "err";
-  errSpan.textContent = String(detail);
-  panelBody.appendChild(errSpan);
-  statusPanel.style.display = "block";
+// --- Safe DOM Markdown Renderer (STRICTLY ZERO innerHTML) ---
+
+function appendInlineFormatted(parent, text) {
+  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  let lastIdx = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parent.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+    }
+    const tok = match[0];
+    if (tok.startsWith("`") && tok.endsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = tok.slice(2, -2);
+      parent.appendChild(strong);
+    }
+    lastIdx = match.index + tok.length;
+  }
+  if (lastIdx < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function renderSafeMarkdown(container, rawText) {
+  container.textContent = "";
+  const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  let listEl = null;
+  let listTag = null;
+
+  const flushList = () => {
+    if (listEl) {
+      container.appendChild(listEl);
+      listEl = null;
+      listTag = null;
+    }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block
+    if (line.trim().startsWith("```")) {
+      flushList();
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = codeLines.join("\n");
+      pre.appendChild(code);
+      container.appendChild(pre);
+      i += 1;
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushList();
+      i += 1;
+      continue;
+    }
+
+    // Headings
+    const hMatch = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (hMatch) {
+      flushList();
+      const h3 = document.createElement("h3");
+      appendInlineFormatted(h3, hMatch[1]);
+      container.appendChild(h3);
+      i += 1;
+      continue;
+    }
+
+    // Unordered bullets
+    const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      if (listTag !== "ul") {
+        flushList();
+        listEl = document.createElement("ul");
+        listTag = "ul";
+      }
+      const li = document.createElement("li");
+      appendInlineFormatted(li, ulMatch[1]);
+      listEl.appendChild(li);
+      i += 1;
+      continue;
+    }
+
+    // Ordered list
+    const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+    if (olMatch) {
+      if (listTag !== "ol") {
+        flushList();
+        listEl = document.createElement("ol");
+        listTag = "ol";
+      }
+      const li = document.createElement("li");
+      appendInlineFormatted(li, olMatch[1]);
+      listEl.appendChild(li);
+      i += 1;
+      continue;
+    }
+
+    // Plain paragraph
+    flushList();
+    const p = document.createElement("p");
+    appendInlineFormatted(p, line);
+    container.appendChild(p);
+    i += 1;
+  }
+  flushList();
+}
+
+// --- Mode & Surface Helpers ---
+
+function setAppMode(mode) {
+  appMode = mode;
+  document.body.dataset.mode = mode;
+
+  const isFriend = mode === "friend";
+  const isPaired = mode === "paired";
+
+  // Hard isolation: Paired drawers & buttons NEVER show in Friend Link mode
+  pagesDrawerBtn.hidden = !isPaired;
+  askDrawerBtn.hidden = !isPaired;
+  pagesDrawer.hidden = !isPaired;
+  askDrawer.hidden = !isPaired;
+
+  friendTrustBtn.hidden = !isFriend;
+  copyShareLinkBtn.hidden = !isFriend;
+  if (!isFriend) {
+    trustPopover.hidden = true;
+    friendTrustBtn.setAttribute("aria-expanded", "false");
+  }
+
+  hideChromeBtn.hidden = !(isFriend || isPaired);
+}
+
+function showCard({ eyebrow = "Private Reader", dotState = "", heading = "Syke.", body = "", error = "" }) {
+  cardWrap.hidden = false;
   sandboxFrame.style.display = "none";
+  cardEyebrowText.textContent = eyebrow;
+  cardDot.className = dotState ? `dot dot-${dotState}` : "dot";
+  cardHeading.textContent = heading;
+  cardBody.textContent = "";
+  appendInlineFormatted(cardBody, String(body || ""));
+  if (error) {
+    cardError.textContent = String(error);
+    cardError.hidden = false;
+  } else {
+    cardError.textContent = "";
+    cardError.hidden = true;
+  }
+}
+
+function setHeaderPageInfo(title, meta = "") {
+  if (title) {
+    barSep.hidden = false;
+    pageHeading.hidden = false;
+    pageTitle.textContent = title;
+    pageMeta.textContent = meta;
+    document.title = `${title} — Syke.`;
+  } else {
+    barSep.hidden = true;
+    pageHeading.hidden = true;
+    pageTitle.textContent = "";
+    pageMeta.textContent = "";
+    document.title = "Syke.";
+  }
+}
+
+function hideAllCardSubBoxes() {
+  sasBox.hidden = true;
+  ipadGuideBox.hidden = true;
+  handoffBox.hidden = true;
+  pairFormBox.hidden = true;
+  howPrivateDetails.hidden = true;
+}
+
+function teardownSession() {
+  sessionGen += 1;
+  blobReqGen += 1;
+  if (activeSocket) {
+    activeSocket.close();
+    activeSocket = null;
+  }
+  reconnectPairedFn = null;
+  if (pass0FallbackTimer) {
+    clearTimeout(pass0FallbackTimer);
+    pass0FallbackTimer = null;
+  }
+  for (const t of activeAskTimers.values()) clearTimeout(t);
+  activeAskTimers.clear();
+  activePingBatch.clear();
+  peerLiveRttMs.clear();
+  pairedDevice = null;
+  activeCard = null;
+  activeShareUrl = null;
+  pendingDeepLinkPageId = null;
+  pendingUpdatedCard = null;
+  pendingHtml = null;
+  pendingRenderNonce = null;
+  pageUpdatePill.hidden = true;
+  linkToast.hidden = true;
+  document.body.classList.remove("chrome-hidden");
+  closeAllOverlays();
+  hideAllCardSubBoxes();
+  setHeaderPageInfo("");
 }
 
 function deliverHtmlToSandbox(html) {
+  const nonce =
+    crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   pendingHtml = html;
+  pendingRenderNonce = nonce;
   renderSeq += 1;
   sandboxFrame.style.display = "block";
-  sandboxFrame.src = `./sandbox/frame.html?r=${renderSeq}`;
+  sandboxFrame.src = `./sandbox/frame.html?r=${renderSeq}&n=${encodeURIComponent(nonce)}`;
 }
 
-async function openEncryptedBlob(b, relayUrl, k) {
-  panelHeading.textContent = "Downloading & unlocking locally…";
-  panelBody.textContent = `Fetching encrypted blob ${b.slice(0, 12)}… from ${relayUrl}`;
-  statusPanel.style.display = "block";
-  sandboxFrame.style.display = "none";
+async function openEncryptedBlob(b, relayUrl, k, { isFriend = false, card = null } = {}) {
+  const mySession = sessionGen;
+  const myBlobReq = ++blobReqGen;
+  pendingUpdatedCard = null;
+  pageUpdatePill.hidden = true;
+  hideAllCardSubBoxes();
+  showCard({
+    eyebrow: "Unlocking locally",
+    dotState: "warn",
+    heading: (card && card.title) || "Opening private page…",
+    body: "Decrypting on your device.",
+  });
 
   let resp = await fetch(`${relayUrl}/blob/${b}`, { mode: "cors", credentials: "omit" });
+  if (mySession !== sessionGen || myBlobReq !== blobReqGen) return;
   if (resp.status === 404) {
     resp = await fetch(`${relayUrl}/${b}`, { mode: "cors", credentials: "omit" });
+    if (mySession !== sessionGen || myBlobReq !== blobReqGen) return;
   }
   if (!resp.ok) {
-    throw new Error(`Locker returned HTTP ${resp.status} (link may have expired)`);
+    throw new Error(`This page is no longer available on the drop-box (HTTP ${resp.status}).`);
   }
   const rawBuf = await resp.arrayBuffer();
+  if (mySession !== sessionGen || myBlobReq !== blobReqGen) return;
   const { html, meta } = await decryptSykeBlob(rawBuf, b, k);
+  if (mySession !== sessionGen || myBlobReq !== blobReqGen) return;
 
-  pageTitle.textContent = meta.title || "Untitled Syke Page";
-  document.title = `${pageTitle.textContent} — Syke`;
-  const kb = Math.max(1, Math.round(rawBuf.byteLength / 1024));
-  pageMeta.textContent = `${meta.source_machine || "device"} · ${kb} KB · verified SHA-256`;
-  trustBadge.textContent = "Unlocked locally · Sandboxed";
-  statusDot.style.background = "#0F766E";
+  const resolvedTitle = (card && card.title) || meta.title || "Untitled Page";
+  const machine = (card && card.source_machine) || meta.source_machine || "";
+  const age = card && card._ts ? formatAge(card._ts) : "";
+  const metaLabel = isFriend ? "" : [machine, age].filter(Boolean).join(" · ");
+
+  setHeaderPageInfo(resolvedTitle, metaLabel);
+
+  if (isFriend) {
+    proofSha.textContent = b;
+    proofRelay.textContent = hostFromUrl(relayUrl);
+    if (currentBuildSha) {
+      proofCommit.textContent = currentBuildSha.slice(0, 8);
+      proofSourceLink.href = `https://github.com/saxenauts/syke/tree/${currentBuildSha}/viewer`;
+    }
+  }
+
   deliverHtmlToSandbox(html);
 }
 
-// --- Paired Pages UI & Remote Talk to Syke (Zero innerHTML XSS) ---
+// --- Drawer & Popover Controls ---
 
-function renderShelfList() {
-  shelfList.textContent = "";
-  const now = Math.floor(Date.now() / 1000);
-  const activeCards = shelfCards.filter((c) => !c.expires_at || Number(c.expires_at) > now);
-  if (!activeCards.length) {
-    const empty = document.createElement("div");
-    empty.style.cssText = "padding:10px; font-size:12.5px; color:var(--ink-2);";
-    empty.textContent = "No saved pages synced yet. Run `syke page pin ./index.html` on your Mac.";
-    shelfList.appendChild(empty);
-    return;
-  }
-  activeCards.forEach((card, idx) => {
-    const btn = document.createElement("button");
-    btn.className = "shelf-item";
-    const strong = document.createElement("strong");
-    strong.textContent = String(card.title || "Untitled");
-    const small = document.createElement("small");
-    const machine = String(card.source_machine || "device");
-    small.textContent = card.cached
-      ? `● Cached · ${machine} (works asleep)`
-      : `○ Live on ${machine}`;
-    btn.appendChild(strong);
-    btn.appendChild(small);
-
-    btn.addEventListener("click", async () => {
-      shelfList
-        .querySelectorAll(".shelf-item")
-        .forEach((el, i) => el.classList.toggle("active", i === idx));
-      try {
-        await openEncryptedBlob(
-          card.sha256,
-          normalizeRelayUrl(card.relay_url || pairedDevice.relayHttp),
-          card.key_b64url
-        );
-      } catch (err) {
-        showError("Could not open saved page", err.message || err);
-      }
-    });
-    shelfList.appendChild(btn);
-  });
+function closeAllOverlays() {
+  pagesDrawer.classList.remove("open");
+  askDrawer.classList.remove("open");
+  drawerScrim.classList.remove("open");
+  pagesDrawerBtn.classList.remove("btn-active");
+  askDrawerBtn.classList.remove("btn-active");
+  pagesDrawerBtn.setAttribute("aria-expanded", "false");
+  askDrawerBtn.setAttribute("aria-expanded", "false");
+  trustPopover.hidden = true;
+  friendTrustBtn.setAttribute("aria-expanded", "false");
 }
 
-async function activatePairedShelf(device) {
+function togglePagesDrawer(forceOpen = null) {
+  if (appMode !== "paired") return;
+  const open = forceOpen !== null ? forceOpen : !pagesDrawer.classList.contains("open");
+  closeAllOverlays();
+  if (open) {
+    pagesDrawer.classList.add("open");
+    drawerScrim.classList.add("open");
+    pagesDrawerBtn.classList.add("btn-active");
+    pagesDrawerBtn.setAttribute("aria-expanded", "true");
+    pagesFilterInput.focus();
+  }
+}
+
+function toggleAskDrawer(forceOpen = null) {
+  if (appMode !== "paired") return;
+  const open = forceOpen !== null ? forceOpen : !askDrawer.classList.contains("open");
+  closeAllOverlays();
+  if (open) {
+    askDrawer.classList.add("open");
+    drawerScrim.classList.add("open");
+    askDrawerBtn.classList.add("btn-active");
+    askDrawerBtn.setAttribute("aria-expanded", "true");
+    renderPeerPicker();
+    renderAskContextChip();
+    renderAskThread();
+    probeAllMacPeers();
+    askInput.focus();
+  }
+}
+
+pagesDrawerBtn.addEventListener("click", () => togglePagesDrawer());
+askDrawerBtn.addEventListener("click", () => toggleAskDrawer());
+closePagesBtn.addEventListener("click", closeAllOverlays);
+closeAskBtn.addEventListener("click", closeAllOverlays);
+drawerScrim.addEventListener("click", closeAllOverlays);
+
+hideChromeBtn.addEventListener("click", () => {
+  closeAllOverlays();
+  document.body.classList.add("chrome-hidden");
+});
+
+restoreChromeBtn.addEventListener("click", () => {
+  document.body.classList.remove("chrome-hidden");
+});
+
+friendTrustBtn.addEventListener("click", () => {
+  if (appMode !== "friend") return;
+  const opening = trustPopover.hidden;
+  trustPopover.hidden = !opening;
+  friendTrustBtn.setAttribute("aria-expanded", String(opening));
+});
+
+closeTrustPopBtn.addEventListener("click", () => {
+  trustPopover.hidden = true;
+  friendTrustBtn.setAttribute("aria-expanded", "false");
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (document.body.classList.contains("chrome-hidden")) {
+      document.body.classList.remove("chrome-hidden");
+    } else {
+      closeAllOverlays();
+    }
+  }
+});
+
+// --- Paired Pages Rendering & Deep-Link Handling ---
+
+function findCardByPageId(pageId) {
+  const needle = String(pageId || "").trim().toLowerCase();
+  if (!needle) return null;
+  return (
+    savedPages.find(
+      (c) =>
+        cardKey(c).toLowerCase() === needle ||
+        String(c.sha256 || "").toLowerCase().startsWith(needle)
+    ) || null
+  );
+}
+
+async function openSavedPageCard(card, { updateHash = true, closeDrawer = true } = {}) {
+  if (!card || !card.sha256 || !card.key_b64url) return;
+  activeCard = card;
+  pendingDeepLinkPageId = null;
+  const pid = cardKey(card);
+  await saveLastPageId(pid);
+  if (updateHash) {
+    replaceHashSilently(`#page=${encodeURIComponent(pid)}`);
+  }
+  if (closeDrawer) closeAllOverlays();
+  renderPagesList();
+  renderAskContextChip();
+  renderPeerPicker();
+  try {
+    await openEncryptedBlob(
+      card.sha256,
+      normalizeRelayUrl(card.relay_url || (pairedDevice && pairedDevice.relayHttp)),
+      card.key_b64url,
+      { isFriend: false, card }
+    );
+  } catch (err) {
+    showCard({
+      eyebrow: "Could not open page",
+      dotState: "err",
+      heading: card.title || "Page unavailable",
+      body: "Try syncing your pages or re-saving the file from your Mac.",
+      error: err.message || String(err),
+    });
+  }
+}
+
+function renderPagesList() {
+  const now = Math.floor(Date.now() / 1000);
+  const activeCards = savedPages.filter((c) => !c.expires_at || Number(c.expires_at) > now);
+  pagesCountChip.textContent = String(activeCards.length);
+
+  const query = (pagesFilterInput.value || "").trim().toLowerCase();
+  const filtered = query
+    ? activeCards.filter((c) => {
+        const hay = `${c.title || ""} ${c.source_machine || ""} ${cardKey(c)}`.toLowerCase();
+        return hay.includes(query);
+      })
+    : activeCards;
+
+  pagesList.textContent = "";
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "pages-empty";
+    appendInlineFormatted(
+      empty,
+      activeCards.length
+        ? "No pages match that filter."
+        : "No saved pages yet. Run `syke page save ./index.html` on any linked Mac and it will appear here automatically."
+    );
+    pagesList.appendChild(empty);
+    return;
+  }
+
+  const activeId = activeCard ? cardKey(activeCard) : "";
+  for (const card of filtered) {
+    const cid = cardKey(card);
+    const row = document.createElement("div");
+    row.className = cid && cid === activeId ? "page-row active" : "page-row";
+
+    const mainBtn = document.createElement("button");
+    mainBtn.className = "page-row-main";
+    const titleEl = document.createElement("span");
+    titleEl.className = "page-row-title";
+    titleEl.textContent = String(card.title || "Untitled");
+
+    const subEl = document.createElement("span");
+    subEl.className = "page-row-sub";
+    const machine = String(card.source_machine || "Mac");
+    const age = formatAge(card._ts);
+    const statusText = card.cached === false ? `on ${machine}` : "sleep-safe";
+    subEl.textContent = [machine, age, statusText].filter(Boolean).join(" · ");
+
+    mainBtn.appendChild(titleEl);
+    mainBtn.appendChild(subEl);
+    mainBtn.addEventListener("click", () => openSavedPageCard(card));
+
+    const copyBtn = document.createElement("button");
+    copyBtn.className = "btn btn-ghost page-row-copy";
+    copyBtn.textContent = "Copy";
+    copyBtn.title = "Copy key-free #page link for your devices";
+    copyBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const url = `${window.location.origin}${window.location.pathname}#page=${encodeURIComponent(cid)}`;
+      copyTextWithFeedback(url, copyBtn, "Copy", "Copied");
+    });
+
+    row.appendChild(mainBtn);
+    row.appendChild(copyBtn);
+    pagesList.appendChild(row);
+  }
+}
+
+pagesFilterInput.addEventListener("input", renderPagesList);
+
+pageUpdatePill.addEventListener("click", () => {
+  if (pendingUpdatedCard) {
+    openSavedPageCard(pendingUpdatedCard, { updateHash: true, closeDrawer: false });
+  }
+});
+
+// --- Multi-Machine Peer Roster & 2s Live Ping ---
+
+function isBrowserOs(osName) {
+  const os = String(osName || "").toLowerCase();
+  return ["browser", "ipad", "iphone", "ios", "macintel"].some((m) => os.includes(m));
+}
+
+function getAskableMacPeers() {
+  const list = [];
+  const devices = (peerRoster && peerRoster.devices) || {};
+  for (const [pk, info] of Object.entries(devices)) {
+    const lc = String(pk).toLowerCase();
+    if (!info || typeof info !== "object") continue;
+    if (pairedDevice && lc === String(pairedDevice.devicePubkey || "").toLowerCase()) continue;
+    if (revokedPubkeys.has(lc)) continue;
+    const caps = info.capabilities && typeof info.capabilities === "object" ? info.capabilities : {};
+    const browserLike = isBrowserOs(info.os) || isBrowserOs(info.name);
+    if (caps.remote_ask === false || (caps.remote_ask === undefined && browserLike)) continue;
+    list.push({
+      pubkey: lc,
+      name: String(info.name || lc.slice(0, 12)),
+      os: String(info.os || "Mac"),
+      last_seen_at: Number(info.last_seen_at || 0),
+      active_projects: Array.isArray(info.active_projects) ? info.active_projects : [],
+    });
+  }
+  // Ensure initial pairing host is always present if not revoked
+  if (pairedDevice && pairedDevice.hostPubkey) {
+    const hpk = String(pairedDevice.hostPubkey).toLowerCase();
+    if (!revokedPubkeys.has(hpk) && !list.some((p) => p.pubkey === hpk)) {
+      list.push({
+        pubkey: hpk,
+        name: pairedDevice.hostName || hpk.slice(0, 12),
+        os: "Mac",
+        last_seen_at: 0,
+        active_projects: [],
+      });
+    }
+  }
+  list.sort((a, b) => a.name.localeCompare(b.name));
+  return list;
+}
+
+function isPeerAwake(pubkey) {
+  const rec = peerLiveRttMs.get(pubkey);
+  if (!rec) return false;
+  return Date.now() - rec.atMs < 90_000;
+}
+
+function pickAutoTargetPeer() {
+  const peers = getAskableMacPeers();
+  if (!peers.length) return null;
+  const awake = peers.filter((p) => isPeerAwake(p.pubkey));
+
+  // Prefer the creator Mac of the currently open page if it is awake
+  const pageAuthor = String((activeCard && activeCard.source_machine) || "").toLowerCase();
+  if (pageAuthor) {
+    const authorAwake = awake.find(
+      (p) => p.name.toLowerCase() === pageAuthor || pageAuthor.includes(p.name.toLowerCase())
+    );
+    if (authorAwake) return authorAwake;
+  }
+
+  // Next, pick fastest awake Mac
+  if (awake.length) {
+    awake.sort(
+      (a, b) =>
+        (peerLiveRttMs.get(a.pubkey)?.rttMs ?? 9999) -
+        (peerLiveRttMs.get(b.pubkey)?.rttMs ?? 9999)
+    );
+    return awake[0];
+  }
+
+  // Fallback when all Macs appear asleep: creator Mac or most recently seen Mac
+  if (pageAuthor) {
+    const authorMatch = peers.find(
+      (p) => p.name.toLowerCase() === pageAuthor || pageAuthor.includes(p.name.toLowerCase())
+    );
+    if (authorMatch) return authorMatch;
+  }
+  peers.sort((a, b) => Number(b.last_seen_at || 0) - Number(a.last_seen_at || 0));
+  return peers[0];
+}
+
+function updateLiveDotIndicator() {
+  const peers = getAskableMacPeers();
+  const anyAwake = peers.some((p) => isPeerAwake(p.pubkey));
+  askLiveDot.className = anyAwake ? "dot dot-live" : "dot";
+}
+
+function updatePairedFootMeta() {
+  if (!pairedDevice) return;
+  const macCount = getAskableMacPeers().length;
+  const label = macCount === 1 ? "1 Mac linked" : `${macCount} Macs linked`;
+  pairedFootMeta.textContent = `${pairedDevice.deviceName || "Browser"} · ${label}`;
+}
+
+function renderPeerPicker() {
+  const peers = getAskableMacPeers();
+  updateLiveDotIndicator();
+  updatePairedFootMeta();
+  peerPills.textContent = "";
+
+  if (selectedPeerKey !== "auto" && !peers.some((p) => p.pubkey === selectedPeerKey)) {
+    selectedPeerKey = "auto";
+  }
+
+  // Auto pill
+  const autoBtn = document.createElement("button");
+  autoBtn.className = selectedPeerKey === "auto" ? "peer-pill selected" : "peer-pill";
+  autoBtn.textContent = "Auto";
+  autoBtn.addEventListener("click", () => {
+    selectedPeerKey = "auto";
+    renderPeerPicker();
+  });
+  peerPills.appendChild(autoBtn);
+
+  const pageAuthor = String((activeCard && activeCard.source_machine) || "").toLowerCase();
+  for (const peer of peers) {
+    const btn = document.createElement("button");
+    btn.className = selectedPeerKey === peer.pubkey ? "peer-pill selected" : "peer-pill";
+    const dot = document.createElement("span");
+    const live = isPeerAwake(peer.pubkey);
+    dot.className = live ? "dot dot-live" : "dot";
+
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = peer.name;
+
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "peer-pill-meta";
+    const isAuthor = pageAuthor && (peer.name.toLowerCase() === pageAuthor || pageAuthor.includes(peer.name.toLowerCase()));
+    if (live) {
+      const rtt = peerLiveRttMs.get(peer.pubkey)?.rttMs;
+      metaSpan.textContent = isAuthor ? `${rtt}ms · author` : `${rtt}ms`;
+    } else if (peer.last_seen_at) {
+      metaSpan.textContent = formatAge(peer.last_seen_at);
+    } else {
+      metaSpan.textContent = "asleep";
+    }
+
+    btn.appendChild(dot);
+    btn.appendChild(nameSpan);
+    btn.appendChild(metaSpan);
+    btn.addEventListener("click", () => {
+      selectedPeerKey = peer.pubkey;
+      renderPeerPicker();
+    });
+    peerPills.appendChild(btn);
+  }
+
+  // Calm status hint underneath pills
+  const target =
+    selectedPeerKey === "auto"
+      ? pickAutoTargetPeer()
+      : peers.find((p) => p.pubkey === selectedPeerKey) || null;
+  if (!target) {
+    peerHint.textContent = "No linked Macs found yet. Pair a Mac to ask Syke remotely.";
+  } else if (isPeerAwake(target.pubkey)) {
+    const projs = target.active_projects && target.active_projects.length
+      ? ` · Knows: ${target.active_projects.slice(0, 4).join(", ")}`
+      : "";
+    peerHint.textContent = `Sending to ${target.name} (awake)${projs}`;
+  } else {
+    peerHint.textContent = `${target.name} appears asleep right now. You can still ask — it will answer when it wakes.`;
+  }
+}
+
+async function probeAllMacPeers() {
+  if (!activeSocket || !pairedDevice) return;
+  const peers = getAskableMacPeers();
+  if (!peers.length) return;
+  try {
+    await activeSocket.ensureConnected();
+  } catch {
+    peerHint.textContent = "Relay offline right now. Your open page stays readable until you reconnect.";
+    return;
+  }
+  const nowMs = Date.now();
+  for (const peer of peers) {
+    const pingId = `ping-${peer.pubkey.slice(0, 8)}-${nowMs}`;
+    activePingBatch.set(pingId, { sentAtMs: nowMs, targetPk: peer.pubkey });
+    try {
+      sendPeerPing(activeSocket, pairedDevice, peer.pubkey, pingId);
+    } catch {}
+  }
+  setTimeout(() => {
+    renderPeerPicker();
+  }, 2100);
+}
+
+pingPeersBtn.addEventListener("click", () => {
+  peerHint.textContent = "Pinging your Macs…";
+  probeAllMacPeers();
+});
+
+// --- Ask Syke Conversation Thread ---
+
+function renderAskContextChip() {
+  if (!activeCard) {
+    contextChipRow.hidden = true;
+    return;
+  }
+  contextChipRow.hidden = false;
+  const title = activeCard.title || "Untitled";
+  const machine = activeCard.source_machine || "Mac";
+  contextChipLabel.textContent = attachPageContext
+    ? `Page context: "${title}" (${machine})`
+    : `Page context off ("${title}")`;
+  contextToggleBtn.textContent = attachPageContext ? "Attached" : "Off";
+  contextToggleBtn.classList.toggle("btn-active", attachPageContext);
+}
+
+contextToggleBtn.addEventListener("click", () => {
+  attachPageContext = !attachPageContext;
+  renderAskContextChip();
+});
+
+function renderAskThread() {
+  askThread.textContent = "";
+  if (!askMessages.length) {
+    const empty = document.createElement("div");
+    empty.className = "ask-empty";
+    const strong = document.createElement("strong");
+    strong.textContent = "Talk to your awake Syke.";
+    const p = document.createElement("p");
+    p.textContent =
+      "Questions are encrypted end-to-end and answered by your Mac's full-quality Syke — never degraded.";
+    empty.appendChild(strong);
+    empty.appendChild(p);
+    askThread.appendChild(empty);
+    return;
+  }
+
+  for (const item of askMessages) {
+    const wrap = document.createElement("div");
+    wrap.className = "msg";
+
+    if (item.role === "user") {
+      const bubble = document.createElement("div");
+      bubble.className = "msg-user";
+      bubble.textContent = item.text;
+      wrap.appendChild(bubble);
+    } else {
+      const card = document.createElement("div");
+      card.className = "msg-syke";
+
+      const head = document.createElement("div");
+      head.className = "msg-syke-head";
+
+      const author = document.createElement("span");
+      author.className = "msg-syke-author";
+      const dot = document.createElement("span");
+      dot.className =
+        item.status === "error"
+          ? "dot dot-err"
+          : item.status === "queued"
+            ? "dot dot-warn"
+            : item.status === "working"
+              ? "pulse-dot"
+              : "dot dot-live";
+      const authorLabel = document.createElement("span");
+      authorLabel.textContent = `Syke · ${item.machine || "Mac"} · ${formatClock(item.ts)}`;
+      author.appendChild(dot);
+      author.appendChild(authorLabel);
+      head.appendChild(author);
+
+      if (item.status === "done" && item.text) {
+        const copyBtn = document.createElement("button");
+        copyBtn.className = "btn btn-ghost";
+        copyBtn.style.cssText = "padding:2px 7px; font-size:10.5px;";
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", () =>
+          copyTextWithFeedback(item.text, copyBtn, "Copy", "Copied")
+        );
+        head.appendChild(copyBtn);
+      }
+
+      card.appendChild(head);
+
+      if (item.status === "working" || item.status === "queued") {
+        const statusEl = document.createElement("div");
+        statusEl.className = "msg-status";
+        statusEl.textContent = item.statusText || "Thinking…";
+        card.appendChild(statusEl);
+      } else {
+        const body = document.createElement("div");
+        body.className = "msg-body";
+        renderSafeMarkdown(body, item.text || "");
+        card.appendChild(body);
+      }
+      wrap.appendChild(card);
+    }
+    askThread.appendChild(wrap);
+  }
+  askThread.scrollTop = askThread.scrollHeight;
+}
+
+clearAskBtn.addEventListener("click", async () => {
+  askMessages = [];
+  await saveAskThread(askMessages);
+  renderAskThread();
+});
+
+async function sendRemoteAsk() {
+  if (!activeSocket || !pairedDevice) return;
+  const q = askInput.value.trim();
+  if (!q) return;
+
+  const peers = getAskableMacPeers();
+  const target =
+    selectedPeerKey === "auto"
+      ? pickAutoTargetPeer()
+      : peers.find((p) => p.pubkey === selectedPeerKey) || null;
+  if (!target) {
+    peerHint.textContent = "No linked Mac available to answer.";
+    return;
+  }
+
+  askInput.value = "";
+  askInput.style.height = "auto";
+  const reqId = crypto.randomUUID ? crypto.randomUUID() : `ask-${Date.now()}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  askMessages.push({ id: `${reqId}-u`, role: "user", text: q, ts: nowSec });
+  askMessages.push({
+    id: reqId,
+    role: "syke",
+    machine: target.name,
+    status: "working",
+    statusText: `Encrypted → waiting for ${target.name}…`,
+    text: "",
+    ts: nowSec,
+  });
+  await saveAskThread(askMessages);
+  renderAskThread();
+
+  const payload = {
+    jsonrpc: "2.0",
+    method: "message/send",
+    id: reqId,
+    request_id: reqId,
+    question: q,
+    sender_name: pairedDevice.deviceName || "Browser",
+    params: {
+      message: {
+        role: "user",
+        messageId: reqId,
+        parts: [{ kind: "text", text: q }],
+      },
+    },
+  };
+  if (attachPageContext && activeCard) {
+    payload.page_context = {
+      page_id: cardKey(activeCard),
+      title: String(activeCard.title || "").slice(0, 140),
+      source_machine: String(activeCard.source_machine || "").slice(0, 80),
+      source_ref: String(activeCard.source_ref || "").slice(0, 140),
+    };
+  }
+
+  // If no working ACK arrives within 8 seconds, calmly mark queued instead of infinite spinner
+  const ackTimer = setTimeout(async () => {
+    const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
+    if (entry && entry.status === "working" && !entry.acked) {
+      entry.status = "queued";
+      entry.statusText = `Queued for ${target.name} — will answer automatically when it wakes.`;
+      await saveAskThread(askMessages);
+      renderAskThread();
+    }
+  }, 8000);
+  activeAskTimers.set(reqId, ackTimer);
+
+  try {
+    await activeSocket.ensureConnected();
+    wrapAndSendEnvelope(activeSocket, pairedDevice, target.pubkey, "task/request", payload, 3600);
+  } catch (err) {
+    clearTimeout(ackTimer);
+    activeAskTimers.delete(reqId);
+    const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
+    if (entry) {
+      entry.status = "error";
+      entry.text = `Could not reach your relay (${err.message || err}). Try again once back online.`;
+      await saveAskThread(askMessages);
+      renderAskThread();
+    }
+  }
+}
+
+askSendBtn.addEventListener("click", sendRemoteAsk);
+askInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendRemoteAsk();
+  }
+});
+askInput.addEventListener("input", () => {
+  askInput.style.height = "auto";
+  askInput.style.height = `${Math.min(120, askInput.scrollHeight)}px`;
+});
+
+// --- Roster Ingestion ---
+
+async function applyOwnerRosterClaims(claims) {
+  if (!claims || typeof claims !== "object") return;
+  const seq = Number(claims.roster_seq || 0);
+  if (seq < Number(peerRoster.rosterSeq || 0)) return;
+
+  let revokedChanged = false;
+  if (claims.revoked && typeof claims.revoked === "object") {
+    for (const rpk of Object.keys(claims.revoked)) {
+      const lc = String(rpk).toLowerCase();
+      if (!revokedPubkeys.has(lc)) {
+        revokedPubkeys.add(lc);
+        revokedChanged = true;
+      }
+    }
+  }
+  if (revokedChanged) await saveRevokedPubkeys(revokedPubkeys);
+
+  const nextDevices = { ...(peerRoster.devices || {}) };
+  if (claims.devices && typeof claims.devices === "object") {
+    for (const [dpk, info] of Object.entries(claims.devices)) {
+      const lc = String(dpk).toLowerCase();
+      if (!info || typeof info !== "object") continue;
+      if (revokedPubkeys.has(lc)) {
+        delete nextDevices[lc];
+        continue;
+      }
+      const prev = nextDevices[lc] || {};
+      nextDevices[lc] = {
+        ...prev,
+        pubkey: lc,
+        name: String(info.name || prev.name || lc.slice(0, 12)),
+        os: String(info.os || prev.os || "unknown"),
+        is_admin: Boolean(info.is_admin),
+        last_seen_at: Math.max(Number(prev.last_seen_at || 0), Number(info.paired_at || 0)),
+      };
+    }
+  }
+  for (const rpk of revokedPubkeys) {
+    delete nextDevices[rpk];
+  }
+  peerRoster = { rosterSeq: seq, devices: nextDevices };
+  await savePeerRoster(peerRoster);
+  renderPeerPicker();
+}
+
+// --- Paired Viewer Runtime (Strict Pass-0 Ordering + Serialized Dispatch) ---
+
+function handleSelfRevokedIfNeeded(device, mySession) {
+  if (mySession !== sessionGen || !device) return false;
+  const selfPk = String(device.devicePubkey || "").toLowerCase();
+  if (!revokedPubkeys.has(selfPk)) return false;
+  if (activeSocket) {
+    activeSocket.close();
+    activeSocket = null;
+  }
+  reconnectPairedFn = null;
+  closeAllOverlays();
+  hideAllCardSubBoxes();
+  pairFormBox.hidden = false;
+  showCard({
+    eyebrow: "Device disconnected",
+    dotState: "warn",
+    heading: "This browser was revoked.",
+    body: "Access for this device was revoked from one of your Macs. Run `syke peers pair --browser` on a Mac to link it again.",
+  });
+  return true;
+}
+
+async function activatePairedViewer(device, { requestedPageId = null, mySession = sessionGen } = {}) {
   pairedDevice = device;
+  setAppMode("paired");
   await requestPersistentStorage();
+  if (mySession !== sessionGen) return;
+
   seenEnvelopeIds = await loadSeenIds();
   revokedPubkeys = await loadRevokedPubkeys();
+  peerRoster = await loadPeerRoster();
+  savedPages = await loadCachedCards();
+  askMessages = await loadAskThread();
+  if (mySession !== sessionGen) return;
 
-  shelfAside.classList.add("visible");
-  askDrawer.classList.add("visible");
-  unpairBtn.style.display = "inline-block";
-  pageTitle.textContent = `Syke Pages (${device.deviceName})`;
-  pageMeta.textContent = `paired with ${device.hostName}`;
-  trustBadge.textContent = "Paired E2EE Device";
+  if (handleSelfRevokedIfNeeded(device, mySession)) return;
 
-  shelfCards = await loadCachedCards();
-  renderShelfList();
+  renderPagesList();
+  renderPeerPicker();
+  renderAskThread();
 
-  panelHeading.textContent = `Connected to ${device.hostName}`;
-  panelBody.textContent =
-    "Tap any saved page on the left to unlock it locally (works even if your Macs are off), or ask Syke a question below.";
+  // Open requested `#page=<id>`, or last viewed page, or newest saved page — full screen first!
+  let initialCard = null;
+  if (requestedPageId) {
+    initialCard = findCardByPageId(requestedPageId);
+    if (!initialCard) {
+      pendingDeepLinkPageId = requestedPageId;
+      hideAllCardSubBoxes();
+      showCard({
+        eyebrow: "Syncing page",
+        dotState: "warn",
+        heading: "Fetching your saved page…",
+        body: "Connecting to your encrypted drop-box to unlock this page on your device.",
+      });
+    }
+  } else {
+    const lastId = await loadLastPageId();
+    if (mySession !== sessionGen) return;
+    initialCard = (lastId && findCardByPageId(lastId)) || savedPages[0] || null;
+  }
 
-  const skBytes = new Uint8Array(
-    device.skHex.match(/.{2}/g).map((h) => parseInt(h, 16))
-  );
-  activeSocket = new BrowserRelaySocket(device.relayWs, skBytes);
-  const shelfFilter = () => ({
-    kinds: [1059],
-    "#p": [device.devicePubkey],
-    since: Math.max(0, Math.floor(Date.now() / 1000) - 30 * 86400),
-    limit: 200,
-  });
+  if (initialCard) {
+    openSavedPageCard(initialCard, { updateHash: !requestedPageId, closeDrawer: false });
+  } else if (!requestedPageId) {
+    setHeaderPageInfo("Saved pages", `${device.deviceName}`);
+    hideAllCardSubBoxes();
+    howPrivateDetails.hidden = false;
+    showCard({
+      eyebrow: `Linked · ${device.deviceName}`,
+      dotState: "live",
+      heading: "Ready for your pages.",
+      body: "Save any HTML page on a linked Mac with `syke page save ./index.html`, or open Ask Syke in the top bar.",
+    });
+  }
+
+  const skBytes = new Uint8Array(device.skHex.match(/.{2}/g).map((h) => parseInt(h, 16)));
+  const sock = new BrowserRelaySocket(device.relayWs, skBytes, { autoReconnect: true });
+  activeSocket = sock;
+
   const controlFilter = () => ({
     kinds: [30078],
     authors: [device.ownerPubkey],
     limit: 50,
   });
+  const inboxFilter = () => ({
+    kinds: [1059],
+    "#p": [device.devicePubkey],
+    since: Math.max(0, Math.floor(Date.now() / 1000) - 30 * 86400),
+    limit: 200,
+  });
 
-  activeSocket.onMessage(async (msg) => {
+  let inboxSubscribed = false;
+  const subscribePass1Inbox = () => {
+    if (mySession !== sessionGen || activeSocket !== sock) return;
+    if (handleSelfRevokedIfNeeded(device, mySession)) return;
+    if (pass0FallbackTimer) {
+      clearTimeout(pass0FallbackTimer);
+      pass0FallbackTimer = null;
+    }
+    if (inboxSubscribed) return;
+    inboxSubscribed = true;
+    try {
+      sock.subscribe("syke-inbox", inboxFilter());
+      probeAllMacPeers();
+    } catch {}
+  };
+
+  const handleRelayMessage = async (msg) => {
+    if (mySession !== sessionGen || activeSocket !== sock) return;
+
+    // Strict Pass-0 barrier: wait for owner roster/revocations EOSE before Pass-1 inbox!
+    if (msg[0] === "EOSE" && msg[1] === "syke-control") {
+      subscribePass1Inbox();
+      return;
+    }
+
+    if (msg[0] === "EOSE" && msg[1] === "syke-inbox" && pendingDeepLinkPageId) {
+      const missingId = pendingDeepLinkPageId;
+      setTimeout(() => {
+        if (
+          mySession === sessionGen &&
+          pendingDeepLinkPageId === missingId &&
+          !findCardByPageId(missingId)
+        ) {
+          hideAllCardSubBoxes();
+          showCard({
+            eyebrow: "Page not found",
+            dotState: "warn",
+            heading: "This saved page isn't here yet.",
+            body: "It may have expired, been removed, or not finished syncing from your Mac. Tap Pages to open another saved page.",
+          });
+        }
+      }, 2500);
+      return;
+    }
+
     if (msg[0] !== "EVENT" || !msg[2]) return;
     const evt = msg[2];
 
     // Pass-0 owner control events (syke-roster / syke-revocation)
     if (evt.kind === 30078) {
       const roster = verifyOwnerRosterEvent(device.ownerPubkey, evt);
-      if (roster && roster.revoked) {
-        let changed = false;
-        for (const rpk of Object.keys(roster.revoked)) {
-          const lc = String(rpk).toLowerCase();
-          if (!revokedPubkeys.has(lc)) {
-            revokedPubkeys.add(lc);
-            changed = true;
-          }
-        }
-        if (changed) await saveRevokedPubkeys(revokedPubkeys);
+      if (roster) {
+        await applyOwnerRosterClaims(roster);
+        handleSelfRevokedIfNeeded(device, mySession);
         return;
       }
       const revPk = verifyOwnerRevocationCert(device.ownerPubkey, JSON.stringify(evt));
       if (revPk && !revokedPubkeys.has(revPk)) {
         revokedPubkeys.add(revPk);
         await saveRevokedPubkeys(revokedPubkeys);
+        renderPeerPicker();
+        handleSelfRevokedIfNeeded(device, mySession);
       }
       return;
     }
@@ -339,166 +1423,316 @@ async function activatePairedShelf(device) {
         seenEnvelopeIds.add(envelope.id);
         await saveSeenIds(seenEnvelopeIds);
       }
+      if (mySession !== sessionGen) return;
 
       const type = canonicalMessageType(envelope.type);
       const sentAt = Number(envelope.sent_at || 0);
       const payload = await resolveBlobRefPayload(envelope.payload);
+      if (mySession !== sessionGen) return;
+      const senderLc = String(senderPubkey).toLowerCase();
 
       if (type === "device/revoke" && payload) {
         const verifiedPk =
-          String(senderPubkey).toLowerCase() === String(device.ownerPubkey).toLowerCase()
+          senderLc === String(device.ownerPubkey).toLowerCase()
             ? String(payload.revoked_pubkey || "").toLowerCase()
             : verifyOwnerRevocationCert(device.ownerPubkey, payload.revocation_cert_json);
         if (verifiedPk) {
           revokedPubkeys.add(verifiedPk);
           await saveRevokedPubkeys(revokedPubkeys);
+          renderPeerPicker();
+          handleSelfRevokedIfNeeded(device, mySession);
         }
         return;
       }
 
       if (type === "peer/roster" && payload && payload.roster_event_json) {
         const roster = verifyOwnerRosterEvent(device.ownerPubkey, payload.roster_event_json);
-        if (roster && roster.revoked) {
-          for (const rpk of Object.keys(roster.revoked)) {
-            revokedPubkeys.add(String(rpk).toLowerCase());
-          }
-          await saveRevokedPubkeys(revokedPubkeys);
+        if (roster) {
+          await applyOwnerRosterClaims(roster);
+          handleSelfRevokedIfNeeded(device, mySession);
         }
         return;
       }
 
+      if (type === "peer/card" && payload) {
+        const prev = (peerRoster.devices && peerRoster.devices[senderLc]) || {};
+        peerRoster.devices[senderLc] = {
+          ...prev,
+          pubkey: senderLc,
+          name: String(payload.name || prev.name || senderLc.slice(0, 12)),
+          os: String(payload.os || prev.os || "Mac"),
+          capabilities:
+            payload.capabilities && typeof payload.capabilities === "object"
+              ? payload.capabilities
+              : prev.capabilities || {},
+          active_projects: Array.isArray(payload.active_projects)
+            ? payload.active_projects
+            : prev.active_projects || [],
+          last_seen_at: Math.max(
+            Number(prev.last_seen_at || 0),
+            sentAt || Math.floor(Date.now() / 1000)
+          ),
+        };
+        await savePeerRoster(peerRoster);
+        renderPeerPicker();
+        return;
+      }
+
+      if (type === "peer/pong" && payload) {
+        const pingId = String(payload.ping_id || "");
+        const rec = activePingBatch.get(pingId);
+        const rttMs = rec ? Math.max(1, Date.now() - rec.sentAtMs) : 50;
+        peerLiveRttMs.set(senderLc, { rttMs, atMs: Date.now() });
+        const prev = (peerRoster.devices && peerRoster.devices[senderLc]) || {};
+        peerRoster.devices[senderLc] = {
+          ...prev,
+          pubkey: senderLc,
+          name: String(payload.name || prev.name || senderLc.slice(0, 12)),
+          os: String(payload.os || prev.os || "Mac"),
+          capabilities:
+            payload.capabilities && typeof payload.capabilities === "object"
+              ? payload.capabilities
+              : prev.capabilities || { remote_ask: true },
+          last_seen_at: Math.floor(Date.now() / 1000),
+        };
+        await savePeerRoster(peerRoster);
+        renderPeerPicker();
+        return;
+      }
+
       if (type === "page/card" && payload && payload.sha256) {
-        const card = { ...payload, _ts: sentAt || Math.floor(Date.now() / 1000) };
-        const merged = [card, ...shelfCards.filter((c) => c.sha256 !== payload.sha256)];
-        merged.sort((a, b) => Number(b._ts || b.expires_at || 0) - Number(a._ts || a.expires_at || 0));
-        shelfCards = merged;
-        await saveCachedCards(shelfCards);
-        renderShelfList();
-      } else if (type === "page/delete" && payload) {
+        const incoming = { ...payload, _ts: sentAt || Math.floor(Date.now() / 1000) };
+        const incomingId = cardKey(incoming);
+        const prevOpenId = activeCard ? cardKey(activeCard) : "";
+        const prevOpenSha = activeCard ? String(activeCard.sha256 || "") : "";
+
+        savedPages = mergeSavedPages(savedPages, incoming);
+        await saveCachedCards(savedPages);
+        if (mySession !== sessionGen) return;
+        renderPagesList();
+
+        // Only act on the card that actually won monotonic page_rev merge!
+        const winning = findCardByPageId(incomingId);
+        if (!winning || winning.sha256 !== incoming.sha256) return;
+
+        if (
+          pendingDeepLinkPageId &&
+          (incomingId.toLowerCase() === pendingDeepLinkPageId.toLowerCase() ||
+            String(winning.sha256).toLowerCase().startsWith(pendingDeepLinkPageId.toLowerCase()))
+        ) {
+          openSavedPageCard(winning, { updateHash: true, closeDrawer: false });
+          return;
+        }
+
+        if (prevOpenId && incomingId === prevOpenId && winning.sha256 !== prevOpenSha) {
+          pendingUpdatedCard = winning;
+          pageUpdatePill.hidden = false;
+          return;
+        }
+
+        if (!activeCard && !pendingDeepLinkPageId && savedPages.length > 0) {
+          openSavedPageCard(savedPages[0], { updateHash: true, closeDrawer: false });
+        }
+        return;
+      }
+
+      if (type === "page/delete" && payload) {
         const targetSha = String(payload.sha256 || "").toLowerCase();
-        const targetId = String(payload.card_id || "");
-        shelfCards = shelfCards.filter(
+        const targetId = String(payload.card_id || "").toLowerCase();
+        savedPages = savedPages.filter(
           (c) =>
             (!targetSha || String(c.sha256 || "").toLowerCase() !== targetSha) &&
-            (!targetId || String(c.card_id || "") !== targetId)
+            (!targetId || cardKey(c).toLowerCase() !== targetId)
         );
-        await saveCachedCards(shelfCards);
-        renderShelfList();
-      } else if (type === "task/update" && payload) {
-        const reqId = payload.request_id || payload.id;
-        if (pendingAskRequestId && reqId === pendingAskRequestId) {
-          const msgText =
-            (payload.status && payload.status.message) ||
-            `${payload.machine || device.hostName} is thinking…`;
-          askLog.textContent = `${msgText}`;
+        await saveCachedCards(savedPages);
+        renderPagesList();
+        return;
+      }
+
+      if (type === "task/update" && payload) {
+        const reqId = String(payload.request_id || payload.id || "");
+        const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
+        if (entry && entry.status !== "done") {
+          entry.acked = true;
+          entry.status = "working";
+          entry.machine = payload.machine || entry.machine;
+          entry.statusText =
+            (payload.status && payload.status.message) || `${entry.machine} is thinking…`;
+          if (activeAskTimers.has(reqId)) {
+            clearTimeout(activeAskTimers.get(reqId));
+            activeAskTimers.delete(reqId);
+          }
+          await saveAskThread(askMessages);
+          renderAskThread();
         }
-      } else if (type === "task/result" && payload) {
-        const reqId = payload.request_id || payload.id;
-        const matchesPending = pendingAskRequestId && reqId === pendingAskRequestId;
-        const isNewestIdle = !pendingAskRequestId && sentAt >= latestAskTs;
-        if (matchesPending || isNewestIdle) {
-          if (matchesPending) pendingAskRequestId = null;
-          latestAskTs = Math.max(latestAskTs, sentAt);
-          const machine = payload.machine || device.hostName;
-          const text = payload.ok
-            ? payload.answer
-            : `Error from ${machine}: ${payload.error}`;
-          askLog.textContent = `Syke (${machine}):\n${text}`;
+        return;
+      }
+
+      if (type === "task/result" && payload) {
+        const reqId = String(payload.request_id || payload.id || "");
+        if (activeAskTimers.has(reqId)) {
+          clearTimeout(activeAskTimers.get(reqId));
+          activeAskTimers.delete(reqId);
         }
+        const machine = payload.machine || device.hostName || "Mac";
+        const text = payload.ok
+          ? String(payload.answer || "")
+          : `Error from ${machine}: ${payload.error || "Request failed"}`;
+        const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
+        if (entry) {
+          entry.status = payload.ok ? "done" : "error";
+          entry.machine = machine;
+          entry.text = text;
+          entry.ts = sentAt || Math.floor(Date.now() / 1000);
+        } else {
+          askMessages.push({
+            id: reqId || `ans-${Date.now()}`,
+            role: "syke",
+            machine,
+            status: payload.ok ? "done" : "error",
+            text,
+            ts: sentAt || Math.floor(Date.now() / 1000),
+          });
+        }
+        await saveAskThread(askMessages);
+        renderAskThread();
       }
     } catch {}
+  };
+
+  // Serialize every WebSocket frame sequentially so revocations never race same-burst envelopes!
+  let msgChain = Promise.resolve();
+  sock.onMessage((msg) => {
+    msgChain = msgChain.then(() => handleRelayMessage(msg)).catch(() => {});
   });
 
   const connectAndSubscribe = async () => {
+    if (mySession !== sessionGen || activeSocket !== sock) return;
     try {
-      await activeSocket.ensureConnected();
-      activeSocket.subscribe("syke-control", controlFilter());
-      activeSocket.subscribe("syke-shelf", shelfFilter());
-    } catch (err) {
-      askLog.textContent = `Relay offline (${err.message}). Cached pages still open when relay returns.`;
+      await sock.ensureConnected();
+      if (mySession !== sessionGen || activeSocket !== sock) return;
+      inboxSubscribed = false;
+      sock.subscribe("syke-control", controlFilter());
+      if (pass0FallbackTimer) clearTimeout(pass0FallbackTimer);
+      pass0FallbackTimer = setTimeout(() => {
+        subscribePass1Inbox();
+      }, 3000);
+    } catch {
+      updateLiveDotIndicator();
     }
   };
+  reconnectPairedFn = connectAndSubscribe;
   await connectAndSubscribe();
-
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && activeSocket && pairedDevice) {
-      connectAndSubscribe();
-    }
-  });
-  window.addEventListener("online", () => {
-    if (activeSocket && pairedDevice) connectAndSubscribe();
-  });
 }
 
-refreshShelfBtn.addEventListener("click", async () => {
-  if (activeSocket && pairedDevice) {
-    try {
-      await activeSocket.ensureConnected();
-      activeSocket.subscribe("syke-control", {
-        kinds: [30078],
-        authors: [pairedDevice.ownerPubkey],
-        limit: 50,
-      });
-      activeSocket.subscribe("syke-shelf", {
-        kinds: [1059],
-        "#p": [pairedDevice.devicePubkey],
-        since: Math.max(0, Math.floor(Date.now() / 1000) - 30 * 86400),
-        limit: 200,
-      });
-    } catch (err) {
-      askLog.textContent = `Could not refresh pages: ${err.message}`;
-    }
+// Single module-level visibility/online hooks (no listener stacking across mode transitions!)
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && appMode === "paired" && reconnectPairedFn) {
+    reconnectPairedFn();
+  }
+});
+window.addEventListener("online", () => {
+  if (appMode === "paired" && reconnectPairedFn) {
+    reconnectPairedFn();
   }
 });
 
+syncPagesBtn.addEventListener("click", async () => {
+  if (appMode !== "paired" || !reconnectPairedFn) return;
+  syncPagesBtn.textContent = "Syncing…";
+  try {
+    await reconnectPairedFn();
+  } catch {}
+  setTimeout(() => {
+    syncPagesBtn.textContent = "Sync";
+  }, 900);
+});
+
 unpairBtn.addEventListener("click", async () => {
-  if (!window.confirm("Disconnect this browser and wipe its device key from IndexedDB?")) return;
+  if (!window.confirm("Disconnect this device and remove its Syke keys from this browser?")) return;
   if (activeSocket) activeSocket.close();
   await idbClearAll();
   window.location.hash = "";
   window.location.reload();
 });
 
-async function sendRemoteAsk() {
-  if (!activeSocket || !pairedDevice) return;
-  const q = askInput.value.trim();
-  if (!q) return;
-  askInput.value = "";
-  const reqId = crypto.randomUUID ? crypto.randomUUID() : `ask-${Date.now()}`;
-  pendingAskRequestId = reqId;
-  askLog.textContent = `You → ${pairedDevice.hostName} (E2EE): "${q}"\nWaiting for ${pairedDevice.hostName} to run Syke…`;
+// --- Pairing Flow ---
+
+async function executePairing(rawInvite) {
+  const code = extractInviteCodeFromInput(rawInvite);
+  if (!code) {
+    showCard({
+      eyebrow: "Pairing",
+      dotState: "err",
+      heading: "Paste your setup code",
+      body: "Run `syke peers pair --browser` on any linked Mac to get a 3-minute setup code.",
+      error: "Please paste a valid pairing link or syke-pair-… code.",
+    });
+    return;
+  }
+
+  setAppMode("pair");
+  ipadGuideBox.hidden = true;
+  handoffBox.hidden = true;
+  pairFormBox.hidden = true;
+  howPrivateDetails.hidden = true;
+  showCard({
+    eyebrow: "Linking device",
+    dotState: "warn",
+    heading: "Connecting to your Mac…",
+    body: "Creating a private revocable key directly on this device.",
+  });
+
   try {
-    await activeSocket.ensureConnected();
-    wrapAndSendEnvelope(
-      activeSocket,
-      pairedDevice,
-      pairedDevice.hostPubkey,
-      "task/request",
-      {
-        jsonrpc: "2.0",
-        method: "message/send",
-        id: reqId,
-        request_id: reqId,
-        question: q,
-        params: {
-          message: {
-            role: "user",
-            messageId: reqId,
-            parts: [{ kind: "text", text: q }],
-          },
-        },
-      },
-      3600
-    );
+    const paired = await startBrowserPairing(code, ({ sas, hostName }) => {
+      sasCode.textContent = sas;
+      sasLabel.textContent = `Verify this exact 6-digit code matches ${hostName}:`;
+      sasBox.hidden = false;
+      showCard({
+        eyebrow: "Approve on Mac",
+        dotState: "warn",
+        heading: `Confirm on ${hostName}`,
+        body: `Approve this device in your terminal on ${hostName} once the code below matches.`,
+      });
+    });
+    sasBox.hidden = true;
+    replaceHashSilently("#/pages");
+    await activatePairedViewer(paired);
   } catch (err) {
-    pendingAskRequestId = null;
-    askLog.textContent = `Could not send encrypted ask: ${err.message}`;
+    sasBox.hidden = true;
+    pairFormBox.hidden = false;
+    showCard({
+      eyebrow: "Pairing did not complete",
+      dotState: "err",
+      heading: "Could not link this device",
+      body: "Run `syke peers pair --browser` on your Mac for a fresh 3-minute code, then paste it below.",
+      error: err.message || String(err),
+    });
   }
 }
 
-askSendBtn.addEventListener("click", sendRemoteAsk);
-askInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") sendRemoteAsk();
+pairSubmitBtn.addEventListener("click", () => executePairing(pairCodeInput.value));
+pairCodeInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") executePairing(pairCodeInput.value);
+});
+
+copyPairCodeBtn.addEventListener("click", () => {
+  if (pendingPairCode) {
+    copyTextWithFeedback(pendingPairCode, copyPairCodeBtn, "Copy setup code", "Code copied!");
+  }
+});
+
+pairInSafariAnywayBtn.addEventListener("click", () => {
+  if (pendingPairCode) executePairing(pendingPairCode);
+});
+
+copyPageHandoffBtn.addEventListener("click", () => {
+  copyTextWithFeedback(window.location.href, copyPageHandoffBtn, "Copy page link", "Link copied!");
+});
+
+showLinkBrowserBtn.addEventListener("click", () => {
+  pairFormBox.hidden = false;
+  pairCodeInput.focus();
 });
 
 // --- Sandbox Messaging ---
@@ -507,42 +1741,99 @@ window.addEventListener("message", (event) => {
   if (event.source !== sandboxFrame.contentWindow) return;
   const data = event.data || {};
   if (data.type === "syke-sandbox-ready") {
-    if (pendingHtml !== null && sandboxFrame.contentWindow) {
+    // Authenticate per-render nonce so an outgoing untrusted page can NEVER steal the next page!
+    if (
+      pendingHtml !== null &&
+      pendingRenderNonce &&
+      data.nonce === pendingRenderNonce &&
+      sandboxFrame.contentWindow
+    ) {
       const htmlToRender = pendingHtml;
+      const nonce = pendingRenderNonce;
       pendingHtml = null;
-      sandboxFrame.contentWindow.postMessage({ type: "syke-render", html: htmlToRender }, "*");
-      statusPanel.style.display = "none";
+      pendingRenderNonce = null;
+      sandboxFrame.contentWindow.postMessage(
+        { type: "syke-render", html: htmlToRender, nonce },
+        "*"
+      );
+      cardWrap.hidden = true;
       sandboxFrame.style.display = "block";
     }
   } else if (data.type === "syke-open-link" && typeof data.href === "string") {
     if (/^https?:\/\//i.test(data.href)) {
       toastHref.href = data.href;
       toastHref.textContent = data.href;
-      linkToast.style.display = "flex";
+      linkToast.hidden = false;
     }
   }
 });
 
-toastClose.addEventListener("click", () => (linkToast.style.display = "none"));
+toastClose.addEventListener("click", () => {
+  linkToast.hidden = true;
+});
 
-copyLinkBtn.addEventListener("click", async () => {
-  if (!activeShareUrl) return;
-  try {
-    await navigator.clipboard.writeText(activeShareUrl);
-    copyLinkBtn.textContent = "Copied!";
-    setTimeout(() => (copyLinkBtn.textContent = "Copy Share Link"), 1800);
-  } catch {
-    window.prompt("Copy this private share link:", activeShareUrl);
+copyShareLinkBtn.addEventListener("click", () => {
+  if (activeShareUrl) {
+    copyTextWithFeedback(activeShareUrl, copyShareLinkBtn, "Copy link", "Copied");
   }
+});
+
+// --- Hash Navigation Across Modes ---
+
+let suppressHashBoot = false;
+
+function replaceHashSilently(nextHash) {
+  try {
+    suppressHashBoot = true;
+    history.replaceState(null, "", nextHash);
+  } catch {} finally {
+    setTimeout(() => {
+      suppressHashBoot = false;
+    }, 0);
+  }
+}
+
+window.addEventListener("hashchange", () => {
+  if (suppressHashBoot) return;
+  const parsed = parseHashParams(window.location.hash);
+  // Fast in-session switch between saved pages when already paired
+  if (appMode === "paired" && parsed.page && !parsed.b && !parsed.k && !parsed.pair) {
+    const match = findCardByPageId(parsed.page);
+    if (match) {
+      openSavedPageCard(match, { updateHash: false, closeDrawer: true });
+    } else {
+      pendingDeepLinkPageId = parsed.page;
+      hideAllCardSubBoxes();
+      showCard({
+        eyebrow: "Syncing page",
+        dotState: "warn",
+        heading: "Fetching your saved page…",
+        body: "Checking your encrypted drop-box for this saved page.",
+      });
+      if (reconnectPairedFn) reconnectPairedFn();
+    }
+    return;
+  }
+  // Mode transition (e.g., opening #b=..., #pair=..., or #page=... in same tab): clean teardown + reboot
+  teardownSession();
+  boot();
 });
 
 // --- Boot Sequence ---
 
 async function boot() {
+  const mySession = sessionGen;
+  initTheme();
+
   fetch("./version.json")
     .then((r) => (r.ok ? r.json() : null))
     .then((v) => {
-      if (v && v.sha) buildSha.textContent = `commit ${v.sha.slice(0, 8)}`;
+      if (v && v.sha) {
+        currentBuildSha = String(v.sha);
+        buildShaCard.textContent = currentBuildSha.slice(0, 8);
+        proofCommit.textContent = currentBuildSha.slice(0, 8);
+        proofSourceLink.href = `https://github.com/saxenauts/syke/tree/${currentBuildSha}/viewer`;
+      }
     })
     .catch(() => {});
 
@@ -551,44 +1842,31 @@ async function boot() {
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const isStandalone =
     window.matchMedia("(display-mode: standalone)").matches || Boolean(navigator.standalone);
-  if (isIPadOrIOS && !isStandalone) {
-    ipadNote.style.display = "block";
-  }
 
   const parsed = parseHashParams(window.location.hash);
 
-  // Mode 1: Browser/iPad Pairing (`#pair=...`)
-  if (parsed.pair) {
-    panelHeading.textContent = "Pairing this browser with your Mac…";
-    panelBody.textContent = "Generating a revocable device key inside this browser's IndexedDB…";
-    try {
-      const paired = await startBrowserPairing(parsed.pair, ({ sas, hostName }) => {
-        sasCode.textContent = sas;
-        sasBox.style.display = "block";
-        panelHeading.textContent = `Waiting for approval on ${hostName}`;
-        panelBody.textContent = `Confirm this exact 6-digit code in your terminal on ${hostName}.`;
-      });
-      sasBox.style.display = "none";
-      history.replaceState(null, "", "#/shelf");
-      await activatePairedShelf(paired);
-    } catch (err) {
-      sasBox.style.display = "none";
-      showError("Pairing did not complete", err.message || err);
-    }
-    return;
-  }
-
-  // Mode 2: Private Friend Link (`#b=...&r=...&k=...`) with iOS refresh survival
+  // Mode 1: Private Friend Link (`#b=...` or `#k=...`) — STRICT READ-ONLY ISOLATION
+  // Enter friend mode even on malformed/truncated `#b=` so it NEVER falls through to paired workspace!
   let { b, r, k } = parsed;
-  if (b && HEX64_RE.test(b)) {
+  if (b || k) {
+    setAppMode("friend");
+    hideAllCardSubBoxes();
+    if (!b || !HEX64_RE.test(b)) {
+      showCard({
+        eyebrow: "Invalid private link",
+        dotState: "err",
+        heading: "This private link looks incomplete",
+        body: "Part of the link was cut off during copy-paste. Ask the sender for the complete link.",
+      });
+      return;
+    }
+
     const storeKey = `syke_blob_${b}`;
     if (k) {
       try {
         sessionStorage.setItem(storeKey, JSON.stringify({ b, r, k }));
       } catch {}
-      try {
-        history.replaceState(null, "", `#b=${encodeURIComponent(b)}&r=${encodeURIComponent(r)}`);
-      } catch {}
+      replaceHashSilently(`#b=${encodeURIComponent(b)}&r=${encodeURIComponent(r)}`);
     } else {
       try {
         const saved = JSON.parse(sessionStorage.getItem(storeKey) || "null");
@@ -600,37 +1878,100 @@ async function boot() {
     }
 
     if (!k) {
-      showError(
-        "Unlock key missing",
-        "The unlock key (#k=...) is not present in this link or tab session. Ask the sender for the full link."
-      );
+      showCard({
+        eyebrow: "Unlock key missing",
+        dotState: "err",
+        heading: "Need the full private link",
+        body: "The unlock key isn't present in this tab session. Ask the sender to resend the complete link.",
+      });
       return;
     }
     let relayUrl;
     try {
       relayUrl = normalizeRelayUrl(r);
     } catch (err) {
-      showError("Blocked relay URL", err.message);
+      showCard({
+        eyebrow: "Blocked relay",
+        dotState: "err",
+        heading: "Refused insecure relay URL",
+        body: "Private links require an HTTPS storage host.",
+        error: err.message,
+      });
       return;
     }
     activeShareUrl = `${window.location.origin}${window.location.pathname}#b=${b}&r=${encodeURIComponent(r)}&k=${k}`;
-    copyLinkBtn.style.display = "inline-block";
     try {
-      await openEncryptedBlob(b, relayUrl, k);
+      await openEncryptedBlob(b, relayUrl, k, { isFriend: true });
     } catch (err) {
-      showError("Could not unlock page", err.message || err);
+      if (mySession !== sessionGen) return;
+      showCard({
+        eyebrow: "Could not unlock page",
+        dotState: "err",
+        heading: "Private page unavailable",
+        body: "This link may have expired or been removed by the sender.",
+        error: err.message || String(err),
+      });
     }
     return;
   }
 
-  // Mode 3: Paired Device Pages (`#/shelf` or default when already paired)
+  // Mode 2: Browser / iPad Pairing (`#pair=...`)
+  if (parsed.pair) {
+    pendingPairCode = extractInviteCodeFromInput(parsed.pair);
+    if (isIPadOrIOS && !isStandalone) {
+      // Pause BEFORE minting keys so iPadOS doesn't trap keys inside Safari's 7-day ITP sandbox!
+      setAppMode("pair");
+      hideAllCardSubBoxes();
+      ipadGuideBox.hidden = false;
+      showCard({
+        eyebrow: "iPad Home Screen Setup",
+        dotState: "live",
+        heading: "Add Syke to your Home Screen first.",
+        body: "iPadOS gives Home Screen apps their own permanent storage, separate from Safari tabs.",
+      });
+      return;
+    }
+    await executePairing(pendingPairCode);
+    return;
+  }
+
+  // Mode 3: Already-Paired Device (supports `#page=<id>`, `#/pages`, legacy `#/shelf`, or bare `/`)
   try {
     const existing = await loadPairedDevice();
+    if (mySession !== sessionGen) return;
     if (existing) {
-      await activatePairedShelf(existing);
+      await activatePairedViewer(existing, { requestedPageId: parsed.page || null, mySession });
       return;
     }
   } catch {}
+  if (mySession !== sessionGen) return;
+
+  // Mode 4: Unlinked `#page=<id>` Handoff (e.g., tapped inside Antigravity / Claude / iMessage webview)
+  if (parsed.page) {
+    setAppMode("handoff");
+    hideAllCardSubBoxes();
+    handoffBox.hidden = false;
+    howPrivateDetails.hidden = false;
+    showCard({
+      eyebrow: "Private device link",
+      dotState: "live",
+      heading: "Open this page in your linked Syke app.",
+      body: "This link carries no unlock key in the URL — only your paired Macs and iPad can open it. Copy the link and open it in Safari or your Syke Home Screen app.",
+    });
+    return;
+  }
+
+  // Mode 5: Calm Unpaired Home (ready to paste setup code on Home Screen PWA or desktop)
+  setAppMode("home");
+  hideAllCardSubBoxes();
+  pairFormBox.hidden = false;
+  howPrivateDetails.hidden = false;
+  showCard({
+    eyebrow: "Private Reader",
+    dotState: "live",
+    heading: "Your pages, unlocked on your device.",
+    body: "Open a private friend link, or paste a 3-minute pairing code from `syke peers pair --browser` on your Mac.",
+  });
 }
 
 boot();

@@ -1,4 +1,5 @@
-// Real browser Nostr NIP-42 + NIP-44/59 client + IndexedDB key store for paired iPad/browser viewer.
+// Syke Browser Peer Client — NIP-42 + NIP-44/59 E2EE transport & IndexedDB state.
+// Zero runtime CDNs. Keys never leave this device's IndexedDB.
 import {
   bytesToHex,
   finalizeEvent,
@@ -17,6 +18,7 @@ const PROTOCOL_V2 = "syke.protocol.v2";
 const PROTOCOL_V1 = "syke.protocol.v1";
 const MAX_FUTURE_SKEW_S = 300;
 const MAX_SEEN_IDS = 2000;
+const MAX_ASK_THREAD = 60;
 
 const LEGACY_TYPE_MAP = {
   page_card: "page/card",
@@ -104,6 +106,103 @@ export async function saveRevokedPubkeys(revokedSet) {
   await idbSet("revoked_pubkeys", Array.from(revokedSet));
 }
 
+export async function loadPeerRoster() {
+  const raw = await idbGet("peer_roster");
+  if (raw && typeof raw === "object" && raw.devices && typeof raw.devices === "object") {
+    return {
+      rosterSeq: Number(raw.rosterSeq || 0),
+      devices: { ...raw.devices },
+    };
+  }
+  return { rosterSeq: 0, devices: {} };
+}
+
+export async function savePeerRoster(roster) {
+  await idbSet("peer_roster", {
+    rosterSeq: Number(roster.rosterSeq || 0),
+    devices: roster.devices || {},
+  });
+}
+
+export async function loadAskThread() {
+  const list = await idbGet("ask_thread");
+  return Array.isArray(list) ? list : [];
+}
+
+export async function saveAskThread(items) {
+  const trimmed = Array.isArray(items) ? items.slice(-MAX_ASK_THREAD) : [];
+  await idbSet("ask_thread", trimmed);
+}
+
+export async function loadLastPageId() {
+  const id = await idbGet("last_page_id");
+  return typeof id === "string" && id.trim() ? id.trim() : null;
+}
+
+export async function saveLastPageId(pageId) {
+  await idbSet("last_page_id", pageId || "");
+}
+
+// --- Card Deduplication & Legacy Storage Migration ---
+
+export function cardKey(card) {
+  const cid = String((card && (card.card_id || card.id)) || "").trim();
+  if (cid) return cid;
+  const sha = String((card && card.sha256) || "").trim().toLowerCase();
+  return sha ? sha.slice(0, 12) : "";
+}
+
+export function mergeSavedPages(existingCards, incomingCard) {
+  const now = Math.floor(Date.now() / 1000);
+  const byKey = new Map();
+  for (const c of existingCards || []) {
+    if (!c || (c.expires_at && Number(c.expires_at) <= now)) continue;
+    const k = cardKey(c);
+    if (!k) continue;
+    byKey.set(k, c);
+  }
+  if (incomingCard && (!incomingCard.expires_at || Number(incomingCard.expires_at) > now)) {
+    const k = cardKey(incomingCard);
+    if (k) {
+      const prev = byKey.get(k);
+      const prevRev = Number((prev && prev.page_rev) || 0);
+      const nextRev = Number(incomingCard.page_rev || 0);
+      const prevTs = Number((prev && prev._ts) || 0);
+      const nextTs = Number(incomingCard._ts || now);
+      if (!prev || nextRev > prevRev || (nextRev === prevRev && nextTs >= prevTs)) {
+        byKey.set(k, { ...incomingCard, card_id: k, _ts: nextTs });
+      }
+    }
+  }
+  const merged = Array.from(byKey.values());
+  merged.sort((a, b) => Number(b._ts || b.expires_at || 0) - Number(a._ts || a.expires_at || 0));
+  return merged;
+}
+
+export async function loadCachedCards() {
+  const now = Math.floor(Date.now() / 1000);
+  let cards = await idbGet("saved_pages");
+  if (!Array.isArray(cards) || cards.length === 0) {
+    // Seamless one-time migration from pre-PR3 paired browser storage
+    const legacy = await idbGet("shelf_cards");
+    if (Array.isArray(legacy) && legacy.length > 0) {
+      cards = legacy;
+      await idbSet("saved_pages", cards);
+    }
+  }
+  const list = Array.isArray(cards) ? cards : [];
+  let deduped = [];
+  for (const c of list) {
+    if (!c || (c.expires_at && Number(c.expires_at) <= now)) continue;
+    deduped = mergeSavedPages(deduped, c);
+  }
+  return deduped;
+}
+
+export async function saveCachedCards(cards) {
+  await idbSet("saved_pages", Array.isArray(cards) ? cards : []);
+}
+
 // --- Pairing Invite Decoding & Deterministic 6-Digit Safety Code (matches Python syke/net/pairing.py) ---
 
 function b64urlDecodeUtf8(str) {
@@ -115,8 +214,23 @@ function b64urlDecodeUtf8(str) {
   return new TextDecoder().decode(bytes);
 }
 
+export function extractInviteCodeFromInput(rawInput) {
+  const raw = String(rawInput || "").trim();
+  if (!raw) return "";
+  // Accept full https://view.mysyke.com/#pair=... URLs, #pair=..., or raw syke-pair-... codes
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx >= 0) {
+    const frag = raw.slice(hashIdx + 1).replace(/^\//, "");
+    const params = new URLSearchParams(frag);
+    const p = (params.get("pair") || "").trim();
+    if (p) return p;
+  }
+  const match = raw.match(/syke-pair-[A-Za-z0-9_-]+/);
+  return match ? match[0] : raw;
+}
+
 export function decodePairingCode(code) {
-  let clean = (code || "").trim();
+  let clean = extractInviteCodeFromInput(code);
   if (clean.startsWith("syke-pair-")) clean = clean.slice("syke-pair-".length);
   const data = JSON.parse(b64urlDecodeUtf8(clean));
   if (!data || data.v !== 1) throw new Error("Unsupported pairing code");
@@ -142,20 +256,76 @@ export async function computeSafetyCode(ownerPubkey, joinerPubkey, nonce) {
   return `${s.slice(0, 3)}-${s.slice(3)}`;
 }
 
-// --- Lightweight NIP-42 WebSocket Relay Session ---
+// --- Resilient NIP-42 WebSocket Relay Session ---
 
 export class BrowserRelaySocket {
-  constructor(relayWsUrl, secretKeyBytes) {
+  constructor(relayWsUrl, secretKeyBytes, { autoReconnect = true } = {}) {
     this.url = relayWsUrl;
     this.sk = secretKeyBytes;
     this.pk = getPublicKey(secretKeyBytes);
     this.ws = null;
     this.authed = false;
+    this.autoReconnect = autoReconnect;
     this.handlers = new Set();
-    this._authEventId = null;
+    this.statusHandlers = new Set();
+    this._authEventIds = new Set();
+    this._inflightChallenges = new Set();
+    this._authedChallenge = null;
     this._subs = new Map();
-    this._pendingEvents = new Map();
+    this._pendingEvents = new Map(); // id -> { event, ts }
     this._connecting = null;
+    this._closedExplicitly = false;
+    this._reconnectTimer = null;
+    this._reconnectDelayMs = 2000;
+    this._keepaliveTimer = null;
+  }
+
+  _prunePendingEvents() {
+    const cutoff = Date.now() - 60_000;
+    for (const [id, rec] of this._pendingEvents.entries()) {
+      if (!rec || rec.ts < cutoff) this._pendingEvents.delete(id);
+    }
+    while (this._pendingEvents.size > 100) {
+      const oldestKey = this._pendingEvents.keys().next().value;
+      if (!oldestKey) break;
+      this._pendingEvents.delete(oldestKey);
+    }
+  }
+
+  _emitStatus(status) {
+    for (const fn of this.statusHandlers) {
+      try {
+        fn(status);
+      } catch {}
+    }
+  }
+
+  onStatusChange(fn) {
+    this.statusHandlers.add(fn);
+    return () => this.statusHandlers.delete(fn);
+  }
+
+  _scheduleReconnect() {
+    if (!this.autoReconnect || this._closedExplicitly || this._reconnectTimer) return;
+    const delay = this._reconnectDelayMs;
+    this._reconnectDelayMs = Math.min(30000, this._reconnectDelayMs * 2);
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._closedExplicitly) return;
+      this.ensureConnected().catch(() => {
+        this._scheduleReconnect();
+      });
+    }, delay);
+  }
+
+  _startKeepalive() {
+    if (this._keepaliveTimer || !this.autoReconnect) return;
+    this._keepaliveTimer = setInterval(() => {
+      if (this._closedExplicitly) return;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        this.ensureConnected().catch(() => {});
+      }
+    }, 45000);
   }
 
   connect(timeoutMs = 6000) {
@@ -164,35 +334,55 @@ export class BrowserRelaySocket {
     }
     if (this._connecting) return this._connecting;
 
+    this._closedExplicitly = false;
+    this._emitStatus("connecting");
     this._connecting = new Promise((resolve, reject) => {
       const ws = new WebSocket(this.url);
       this.ws = ws;
       this.authed = false;
-      this._authEventId = null;
+      this._authEventIds.clear();
+      this._inflightChallenges.clear();
+      this._authedChallenge = null;
 
       const timer = setTimeout(() => {
         this._connecting = null;
         try {
           ws.close();
         } catch {}
+        this._emitStatus("offline");
         reject(new Error(`Timed out connecting to ${this.url}`));
       }, timeoutMs);
 
       ws.onopen = () => {
         clearTimeout(timer);
         this._connecting = null;
+        if (this._closedExplicitly || this.ws !== ws) {
+          try {
+            ws.close();
+          } catch {}
+          reject(new Error("Relay socket closed during handshake"));
+          return;
+        }
+        this._reconnectDelayMs = 2000;
+        this._startKeepalive();
+        this._emitStatus("connected");
         resolve(this);
       };
       ws.onerror = () => {
         clearTimeout(timer);
         this._connecting = null;
+        this._emitStatus("offline");
         reject(new Error(`WebSocket connection failed (${this.url})`));
       };
       ws.onclose = () => {
         if (this.ws === ws) {
           this.ws = null;
           this.authed = false;
-          this._authEventId = null;
+          this._authEventIds.clear();
+          this._inflightChallenges.clear();
+          this._authedChallenge = null;
+          this._emitStatus("offline");
+          this._scheduleReconnect();
         }
       };
       ws.onmessage = (ev) => {
@@ -206,37 +396,49 @@ export class BrowserRelaySocket {
         const [kind, ...rest] = msg;
 
         if (kind === "AUTH" && typeof rest[0] === "string") {
+          const challenge = rest[0];
+          if (this._authedChallenge === challenge || this._inflightChallenges.has(challenge)) {
+            return;
+          }
+          this._inflightChallenges.add(challenge);
           const authEvt = finalizeEvent(
             {
               kind: 22242,
               created_at: Math.floor(Date.now() / 1000),
               tags: [
                 ["relay", this.url],
-                ["challenge", rest[0]],
+                ["challenge", challenge],
               ],
               content: "",
             },
             this.sk
           );
-          this._authEventId = authEvt.id;
+          this._authEventIds.add(authEvt.id);
           ws.send(JSON.stringify(["AUTH", authEvt]));
           return;
         }
 
         if (kind === "OK" && typeof rest[0] === "string") {
           const [evtId, ok, reason] = rest;
-          if (evtId === this._authEventId) {
+          if (this._authEventIds.has(evtId)) {
+            this._authEventIds.delete(evtId);
             if (ok) {
+              const wasAuthed = this.authed;
               this.authed = true;
-              // Replay active subscriptions and any events deferred by auth-required
-              for (const [subId, filter] of this._subs.entries()) {
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify(["REQ", subId, filter]));
+              const lastCh = Array.from(this._inflightChallenges).pop() || null;
+              if (lastCh) this._authedChallenge = lastCh;
+              this._inflightChallenges.clear();
+              if (!wasAuthed) {
+                this._prunePendingEvents();
+                for (const [subId, filter] of this._subs.entries()) {
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify(["REQ", subId, filter]));
+                  }
                 }
-              }
-              for (const pendingEvt of this._pendingEvents.values()) {
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify(["EVENT", pendingEvt]));
+                for (const rec of this._pendingEvents.values()) {
+                  if (ws.readyState === WebSocket.OPEN && rec && rec.event) {
+                    ws.send(JSON.stringify(["EVENT", rec.event]));
+                  }
                 }
               }
             }
@@ -262,11 +464,6 @@ export class BrowserRelaySocket {
   async ensureConnected(timeoutMs = 6000) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return this;
     await this.connect(timeoutMs);
-    for (const [subId, filter] of this._subs.entries()) {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify(["REQ", subId, filter]));
-      }
-    }
     return this;
   }
 
@@ -279,8 +476,9 @@ export class BrowserRelaySocket {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error("Relay socket not open");
     }
+    this._prunePendingEvents();
     if (event && event.id) {
-      this._pendingEvents.set(event.id, event);
+      this._pendingEvents.set(event.id, { event, ts: Date.now() });
     }
     this.ws.send(JSON.stringify(["EVENT", event]));
   }
@@ -294,8 +492,21 @@ export class BrowserRelaySocket {
   }
 
   close() {
+    this._closedExplicitly = true;
+    this._connecting = null;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    if (this._keepaliveTimer) {
+      clearInterval(this._keepaliveTimer);
+      this._keepaliveTimer = null;
+    }
     this._subs.clear();
     this._pendingEvents.clear();
+    this._authEventIds.clear();
+    this._inflightChallenges.clear();
+    this._authedChallenge = null;
     this.authed = false;
     try {
       if (this.ws) this.ws.close();
@@ -309,7 +520,7 @@ export class BrowserRelaySocket {
 export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
   const inv = decodePairingCode(inviteCode);
   if (Date.now() / 1000 > inv.expiresAt) {
-    throw new Error("Pairing link expired — run `syke pair --browser` again on your Mac.");
+    throw new Error("Pairing code expired — run `syke peers pair --browser` again on your Mac.");
   }
   await requestPersistentStorage();
   const sk = generateSecretKey();
@@ -317,14 +528,13 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
   const sas = await computeSafetyCode(inv.ownerPubkey, pk, inv.nonce);
   if (onSafetyCodeReady) onSafetyCodeReady({ sas, hostName: inv.hostName, relayWs: inv.relayWs });
 
-  const sock = new BrowserRelaySocket(inv.relayWs, sk);
+  const sock = new BrowserRelaySocket(inv.relayWs, sk, { autoReconnect: false });
   await sock.connect();
 
-  const deviceName = /iPad/.test(navigator.userAgent)
-    ? "iPad"
-    : /iPhone/.test(navigator.userAgent)
-      ? "iPhone"
-      : "Browser";
+  const isIPad =
+    /iPad/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const deviceName = isIPad ? "iPad" : /iPhone/.test(navigator.userAgent) ? "iPhone" : "Browser";
   const convKey = nip44.v2.utils.getConversationKey(sk, inv.ownerPubkey);
   const reqBody = JSON.stringify({
     type: "pair_request",
@@ -360,15 +570,31 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
       const evt = msg[2];
       if (evt.kind !== PAIR_EVENT_KIND || evt.pubkey !== inv.ownerPubkey) return;
       if (!verifyEvent(evt)) return;
+      let body;
       try {
         const plain = nip44.v2.decrypt(evt.content, convKey);
-        const body = JSON.parse(plain);
-        if (body.type !== "pair_approved" || body.nonce !== inv.nonce) return;
+        body = JSON.parse(plain);
+      } catch {
+        return;
+      }
+      if (!body || body.type !== "pair_approved" || body.nonce !== inv.nonce) return;
 
-        // Verify signed own_device cert from owner
+      try {
         const certEvt = JSON.parse(body.device_cert_json);
-        if (!verifyEvent(certEvt) || certEvt.pubkey !== inv.ownerPubkey) {
-          throw new Error("Invalid owner signature on own_device cert");
+        if (
+          !verifyEvent(certEvt) ||
+          certEvt.kind !== 30078 ||
+          String(certEvt.pubkey || "").toLowerCase() !== inv.ownerPubkey
+        ) {
+          throw new Error("Invalid owner signature on device certificate");
+        }
+        const certClaims = JSON.parse(certEvt.content);
+        if (
+          !certClaims ||
+          certClaims.role !== "own_device" ||
+          String(certClaims.device_pubkey || "").toLowerCase() !== pk
+        ) {
+          throw new Error("Device certificate does not match this browser's key");
         }
         const paired = {
           skHex: bytesToHex(sk),
@@ -383,10 +609,55 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
           pairedAt: Math.floor(Date.now() / 1000),
         };
         await idbSet("paired_device", paired);
+
+        // Seed initial peer roster from owner-signed roster_event_json if included
+        const initialDevices = {
+          [inv.hostPubkey]: {
+            pubkey: inv.hostPubkey,
+            name: inv.hostName,
+            os: "Darwin",
+            is_admin: true,
+            capabilities: { remote_ask: true, pages: true, protocol: PROTOCOL_V2 },
+            active_projects: [],
+            last_seen_at: Math.floor(Date.now() / 1000),
+          },
+        };
+        let rosterSeq = 0;
+        if (body.roster_event_json) {
+          const claims = verifyOwnerRosterEvent(inv.ownerPubkey, body.roster_event_json);
+          if (claims) {
+            rosterSeq = Number(claims.roster_seq || 0);
+            const devs = claims.devices || {};
+            for (const [dpk, info] of Object.entries(devs)) {
+              const lc = String(dpk).toLowerCase();
+              if (lc === pk || !info || typeof info !== "object") continue;
+              initialDevices[lc] = {
+                pubkey: lc,
+                name: String(info.name || lc.slice(0, 12)),
+                os: String(info.os || "unknown"),
+                is_admin: Boolean(info.is_admin),
+                capabilities: (initialDevices[lc] && initialDevices[lc].capabilities) || {},
+                active_projects: [],
+                last_seen_at: Number(info.paired_at || 0),
+              };
+            }
+          }
+        }
+        await savePeerRoster({ rosterSeq, devices: initialDevices });
+
         clearTimeout(timer);
         sock.close();
         resolve(paired);
-      } catch {}
+      } catch (err) {
+        clearTimeout(timer);
+        sock.close();
+        reject(
+          new Error(
+            (err && err.message) ||
+              "Could not save pairing keys in browser storage (check Private Browsing settings)."
+          )
+        );
+      }
     });
 
     sock.subscribe("pair-wait", { kinds: [PAIR_EVENT_KIND], "#p": [pk], limit: 10 });
@@ -394,20 +665,10 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
   });
 }
 
-// --- Paired Pages & Remote E2EE Talk to Syke ---
+// --- Paired Device Helpers & Protocol Envelopes ---
 
 export async function loadPairedDevice() {
   return await idbGet("paired_device");
-}
-
-export async function loadCachedCards() {
-  const now = Math.floor(Date.now() / 1000);
-  const cards = (await idbGet("shelf_cards")) || [];
-  return cards.filter((c) => !c.expires_at || Number(c.expires_at) > now);
-}
-
-export async function saveCachedCards(cards) {
-  await idbSet("shelf_cards", cards);
 }
 
 export function wrapAndSendEnvelope(sock, paired, receiverPubkey, msgType, payload, ttlS = 3600) {
@@ -433,6 +694,22 @@ export function wrapAndSendEnvelope(sock, paired, receiverPubkey, msgType, paylo
   const gw = nip59.wrapEvent(rumor, sk, receiverPubkey);
   sock.sendEvent(gw);
   return envId;
+}
+
+export function sendPeerPing(sock, paired, receiverPubkey, pingId) {
+  return wrapAndSendEnvelope(
+    sock,
+    paired,
+    receiverPubkey,
+    "peer/ping",
+    {
+      ping_id: pingId,
+      name: paired.deviceName || "Browser",
+      os: "browser",
+      sent_ms: Date.now(),
+    },
+    60
+  );
 }
 
 export function unwrapGiftWrapEvent(paired, event) {
@@ -482,7 +759,6 @@ export function verifyEnvelopeCert(paired, senderPubkey, envelope, revokedPubkey
     const ownerLc = String(paired.ownerPubkey || "").toLowerCase();
     if (revokedPubkeys && revokedPubkeys.has(senderLc)) return false;
 
-    // Enforce TTL freshness & future-skew limits (blocks stale sleep replays)
     const now = Math.floor(Date.now() / 1000);
     const sentAt = Number(envelope.sent_at);
     const ttlS = Number(envelope.ttl_s);
@@ -495,7 +771,7 @@ export function verifyEnvelopeCert(paired, senderPubkey, envelope, revokedPubkey
     }
     if (typeof envelope.device_cert !== "string") return false;
     const certEvt = JSON.parse(envelope.device_cert);
-    if (!verifyEvent(certEvt)) return false;
+    if (!verifyEvent(certEvt) || certEvt.kind !== 30078) return false;
     if (String(certEvt.pubkey || "").toLowerCase() !== ownerLc) {
       return false;
     }

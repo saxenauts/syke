@@ -11,6 +11,10 @@
 <script>
 (function () {
   var rendered = false;
+  var expectedNonce = "";
+  try {
+    expectedNonce = new URLSearchParams(window.location.search).get("n") || "";
+  } catch (_) {}
   var STRICT_CSP_META = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'wasm-unsafe-eval\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src \'none\'; form-action \'none\'; base-uri \'none\';">';
 
   function enforceCsp(html) {
@@ -28,6 +32,7 @@
     if (rendered) return;
     var data = event.data;
     if (!data || data.type !== "syke-render" || typeof data.html !== "string") return;
+    if (expectedNonce && data.nonce !== expectedNonce) return;
     rendered = true;
     document.open();
     document.write(enforceCsp(data.html));
@@ -35,7 +40,7 @@
   });
 
   try {
-    window.parent.postMessage({ type: "syke-sandbox-ready" }, "*");
+    window.parent.postMessage({ type: "syke-sandbox-ready", nonce: expectedNonce }, "*");
   } catch (_) {}
 })();
 </script>

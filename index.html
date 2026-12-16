@@ -1,186 +1,1425 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src https: wss: http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' https://sandbox.mysyke.com; base-uri 'none'; form-action 'none';" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src https: wss: http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' https://sandbox.mysyke.com; base-uri 'none'; form-action 'none';" />
 <meta name="referrer" content="no-referrer" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
-<meta name="apple-mobile-web-app-title" content="Syke Shelf" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Syke" />
+<meta name="theme-color" content="#050A14" id="themeColorMeta" />
+<link rel="icon" type="image/svg+xml" href="./icon.svg" />
+<link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
 <link rel="manifest" href="./manifest.json" />
-<title>Syke Viewer — Encrypted Shelf &amp; Reader</title>
+<title>Syke.</title>
 <style>
-  :root {
-    --bg: #FAFAF8; --surface: #FFFFFF; --subtle: #F2F1EC;
-    --ink: #14161A; --ink-2: #4B525E; --border: #E2E0D8;
-    --green: #0F766E; --amber: #B45309; --red: #B91C1C; --blue: #1D4ED8;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  :root,
+  [data-theme="dark"] {
+    --bg-primary: #050A14;
+    --bg-secondary: #0B1221;
+    --bg-panel: rgba(11, 18, 33, 0.94);
+    --bg-elevated: #111A2E;
+    --bg-bar: rgba(5, 10, 20, 0.90);
+    --bg-scrim: rgba(2, 6, 14, 0.62);
+    --text-primary: #F5F5F5;
+    --text-secondary: #94A3B8;
+    --text-muted: #64748B;
+    --border-soft: rgba(255, 255, 255, 0.10);
+    --border-strong: rgba(255, 255, 255, 0.22);
+    --accent-acid: #CCFF00;
+    --accent-acid-fg: #050A14;
+    --accent-acid-tint: rgba(204, 255, 0, 0.12);
+    --accent-acid-border: rgba(204, 255, 0, 0.34);
+    --status-live: #4ADE80;
+    --status-live-tint: rgba(74, 222, 128, 0.12);
+    --status-warn: #FBBF24;
+    --status-warn-tint: rgba(251, 191, 36, 0.12);
+    --status-err: #F87171;
+    --status-err-tint: rgba(248, 113, 113, 0.12);
+    --page-canvas: #FFFFFF;
+    --shadow-panel: 0 22px 54px rgba(0, 0, 0, 0.56);
+    --font-serif: "Playfair Display", "Iowan Old Style", "New York", Georgia, serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --bar-h: 40px;
   }
+
+  [data-theme="light"] {
+    --bg-primary: #FBF8EF;
+    --bg-secondary: #FFFDF6;
+    --bg-panel: rgba(255, 253, 246, 0.96);
+    --bg-elevated: #F3EDE0;
+    --bg-bar: rgba(251, 248, 239, 0.94);
+    --bg-scrim: rgba(27, 42, 74, 0.28);
+    --text-primary: #1B2A4A;
+    --text-secondary: #4A5A78;
+    --text-muted: #64748B;
+    --border-soft: rgba(43, 76, 196, 0.16);
+    --border-strong: rgba(43, 76, 196, 0.34);
+    --accent-acid: #2B4CC4;
+    --accent-acid-fg: #FFFDF6;
+    --accent-acid-tint: rgba(43, 76, 196, 0.08);
+    --accent-acid-border: rgba(43, 76, 196, 0.30);
+    --status-live: #15803D;
+    --status-live-tint: rgba(21, 128, 61, 0.10);
+    --status-warn: #B45309;
+    --status-warn-tint: rgba(180, 83, 9, 0.10);
+    --status-err: #B91C1C;
+    --status-err-tint: rgba(185, 28, 28, 0.10);
+    --page-canvas: #FFFFFF;
+    --shadow-panel: 0 18px 42px rgba(27, 42, 74, 0.14);
+  }
+
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; background: var(--bg); color: var(--ink); font-family: var(--sans); }
-  body { display: flex; flex-direction: column; overflow: hidden; }
-  .bar {
-    flex: 0 0 auto; background: var(--surface); border-bottom: 1px solid var(--border);
-    padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    font-size: 13px; flex-wrap: wrap;
+  [hidden] { display: none !important; }
+
+  html, body {
+    height: 100%;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
-  .bar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
-  .title { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 44vw; }
-  .meta { font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
-  .bar-right { display: flex; align-items: center; gap: 8px; }
-  button.btn {
-    border: 1px solid var(--border); background: var(--subtle); color: var(--ink);
-    padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer;
+
+  body {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding-top: env(safe-area-inset-top, 0px);
   }
-  button.btn:hover { border-color: var(--ink-2); }
-  button.btn-dark { background: var(--ink); color: #fff; border-color: var(--ink); }
-  .badge {
-    font-family: var(--mono); font-size: 10.5px; padding: 3px 8px; border-radius: 99px;
-    background: #F0FDFA; color: var(--green); border: 1px solid #99F6E4;
+
+  /* --- Razor-Thin Collapsible Top Bar --- */
+  .topbar {
+    flex: 0 0 auto;
+    min-height: var(--bar-h);
+    background: var(--bg-bar);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border-soft);
+    padding: 4px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    z-index: 30;
+    transition: transform 180ms ease, opacity 180ms ease;
   }
-  .workspace { flex: 1 1 auto; display: flex; min-height: 0; overflow: hidden; }
-  aside.shelf {
-    display: none; width: 260px; flex: 0 0 260px; border-right: 1px solid var(--border);
-    background: #F7F6F2; flex-direction: column; overflow: hidden;
+
+  body.chrome-hidden .topbar {
+    display: none;
   }
-  aside.shelf.visible { display: flex; }
-  .shelf-head {
-    padding: 10px 12px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between;
-    font-family: var(--mono); font-size: 11px; color: var(--ink-2);
+
+  .bar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 auto;
   }
-  .shelf-list { flex: 1 1 auto; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-  .shelf-item {
-    text-align: left; border: 1px solid transparent; background: transparent;
-    padding: 9px 10px; border-radius: 7px; cursor: pointer; width: 100%;
+
+  .wordmark {
+    font-family: var(--font-serif);
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+    user-select: none;
+    flex-shrink: 0;
+    text-decoration: none;
   }
-  .shelf-item:hover { background: var(--subtle); }
-  .shelf-item.active { background: var(--surface); border-color: var(--border); }
-  .shelf-item strong { display: block; font-size: 13px; color: var(--ink); }
-  .shelf-item small { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--green); margin-top: 2px; }
-  .main-col { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-  .stage { flex: 1 1 auto; position: relative; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
+
+  .wordmark-dot {
+    color: var(--accent-acid);
+  }
+
+  .bar-sep {
+    width: 1px;
+    height: 14px;
+    background: var(--border-soft);
+    flex-shrink: 0;
+  }
+
+  .page-heading {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .page-title {
+    font-size: 13px;
+    font-weight: 560;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .page-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .bar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  /* --- Buttons & Pills --- */
+  button {
+    font-family: inherit;
+    color: inherit;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid var(--border-soft);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    padding: 5px 10px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    font-weight: 520;
+    line-height: 1.2;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  }
+
+  .btn:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+  }
+
+  .btn:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--accent-acid);
+    outline-offset: 1px;
+  }
+
+  .btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-secondary);
+  }
+
+  .btn-ghost:hover {
+    background: var(--bg-elevated);
+    border-color: var(--border-soft);
+    color: var(--text-primary);
+  }
+
+  .btn-accent {
+    background: var(--accent-acid);
+    color: var(--accent-acid-fg);
+    border-color: var(--accent-acid);
+    font-weight: 620;
+  }
+
+  .btn-accent:hover {
+    background: var(--accent-acid);
+    border-color: var(--accent-acid);
+    filter: brightness(0.94);
+  }
+
+  .btn-active {
+    background: var(--accent-acid-tint);
+    border-color: var(--accent-acid-border);
+    color: var(--text-primary);
+  }
+
+  .btn-danger {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    padding: 4px 8px;
+  }
+
+  .btn-danger:hover {
+    color: var(--status-err);
+    background: var(--status-err-tint);
+    border-color: transparent;
+  }
+
+  .btn-icon {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+
+  .count-chip {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 99px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .dot-live { background: var(--status-live); }
+  .dot-warn { background: var(--status-warn); }
+  .dot-err { background: var(--status-err); }
+
+  .trust-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border-soft);
+    background: var(--status-live-tint);
+    color: var(--text-primary);
+    padding: 4px 10px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    font-weight: 520;
+    cursor: pointer;
+    transition: border-color 140ms ease;
+  }
+
+  .trust-pill:hover {
+    border-color: var(--border-strong);
+  }
+
+  .update-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--accent-acid-border);
+    background: var(--accent-acid-tint);
+    color: var(--text-primary);
+    padding: 3px 9px;
+    border-radius: 99px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+
+  /* --- Floating Restore Pill (when top bar hidden) --- */
+  .restore-pill {
+    display: none;
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
+    right: 12px;
+    z-index: 40;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 99px;
+    background: var(--bg-panel);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--border-soft);
+    box-shadow: var(--shadow-panel);
+    font-family: var(--font-serif);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    cursor: pointer;
+    opacity: 0.78;
+    transition: opacity 140ms ease, border-color 140ms ease;
+  }
+
+  .restore-pill:hover {
+    opacity: 1;
+    border-color: var(--border-strong);
+  }
+
+  body.chrome-hidden .restore-pill {
+    display: inline-flex;
+  }
+
+  /* --- Full-Bleed Main Stage --- */
+  .stage {
+    flex: 1 1 auto;
+    position: relative;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
   iframe#sandboxFrame {
-    flex: 1 1 auto; width: 100%; height: 100%; border: none; background: #fff; display: none;
+    flex: 1 1 auto;
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: var(--page-canvas);
+    display: none;
   }
-  .panel {
-    max-width: 680px; margin: 40px auto; padding: 24px 26px; background: var(--surface);
-    border: 1px solid var(--border); border-radius: 12px; line-height: 1.6;
+
+  /* --- Centered Editorial Surface Cards (Unpaired, Pairing, Handoff, Error) --- */
+  .card-wrap {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 18px 40px;
   }
-  .panel h1 { font-size: 20px; margin-bottom: 8px; }
-  .panel p { color: var(--ink-2); font-size: 14px; margin-bottom: 10px; }
-  .panel code { font-family: var(--mono); font-size: 12.5px; background: var(--subtle); padding: 2px 5px; border-radius: 4px; }
+
+  .card {
+    width: 100%;
+    max-width: 520px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-lg);
+    padding: 30px 28px;
+    box-shadow: var(--shadow-panel);
+  }
+
+  .card-eyebrow {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .card h1 {
+    font-family: var(--font-serif);
+    font-size: 27px;
+    font-weight: 600;
+    line-height: 1.22;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+    margin-bottom: 10px;
+  }
+
+  .card p {
+    font-size: 14.5px;
+    line-height: 1.6;
+    color: var(--text-secondary);
+    margin-bottom: 14px;
+  }
+
+  .card code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border-soft);
+  }
+
+  .card-err {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--status-err-tint);
+    border: 1px solid var(--status-err);
+    color: var(--status-err);
+    font-size: 13.5px;
+    line-height: 1.5;
+    margin-bottom: 14px;
+  }
+
   .sas-box {
-    display: none; margin: 14px 0; padding: 14px; border-radius: 8px;
-    background: #FFFBEB; border: 1px solid #FDE68A; text-align: center;
+    margin: 18px 0;
+    padding: 18px 16px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--accent-acid-border);
+    text-align: center;
   }
-  .sas-code { font-family: var(--mono); font-size: 28px; font-weight: 700; letter-spacing: 0.08em; color: var(--amber); }
-  .err { color: var(--red); font-weight: 600; }
-  .ask-drawer {
-    display: none; flex: 0 0 auto; border-top: 1px solid var(--border);
-    background: var(--subtle); padding: 10px 14px; flex-direction: column; gap: 8px;
+
+  .sas-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-bottom: 6px;
   }
-  .ask-drawer.visible { display: flex; }
-  .ask-log {
-    max-height: 150px; overflow-y: auto; background: var(--surface);
-    border: 1px solid var(--border); border-radius: 7px; padding: 9px 12px;
-    font-size: 13px; color: var(--ink-2); line-height: 1.5; white-space: pre-wrap;
+
+  .sas-code {
+    font-family: var(--font-mono);
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    color: var(--accent-acid);
   }
-  .ask-row { display: flex; gap: 8px; }
-  .ask-row input {
-    flex: 1 1 auto; padding: 8px 11px; border: 1px solid var(--border); border-radius: 7px;
-    font-size: 13px; background: var(--surface);
+
+  .steps-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin: 18px 0;
   }
+
+  .step-item {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-soft);
+  }
+
+  .step-num {
+    flex: 0 0 24px;
+    height: 24px;
+    border-radius: 99px;
+    background: var(--accent-acid-tint);
+    border: 1px solid var(--accent-acid-border);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .step-text {
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  .step-text strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .form-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 14px;
+  }
+
+  .text-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-soft);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 13.5px;
+  }
+
+  .text-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-top: 16px;
+  }
+
+  .card-link-btn {
+    background: none;
+    border: none;
+    padding: 4px 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+
+  .card-link-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .card-foot {
+    margin-top: 22px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+  }
+
+  .card-foot a {
+    color: var(--text-secondary);
+    text-decoration: none;
+  }
+
+  .card-foot a:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+  }
+
+  details.quiet-details {
+    margin-top: 16px;
+    border-top: 1px solid var(--border-soft);
+    padding-top: 12px;
+  }
+
+  details.quiet-details summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  details.quiet-details summary::-webkit-details-marker { display: none; }
+
+  details.quiet-details summary::after {
+    content: "+";
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+  }
+
+  details.quiet-details[open] summary::after {
+    content: "−";
+  }
+
+  /* --- Slide-Over Drawers & Scrim --- */
+  .scrim {
+    position: fixed;
+    inset: 0;
+    background: var(--bg-scrim);
+    z-index: 45;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease;
+  }
+
+  .scrim.open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .drawer {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + var(--bar-h));
+    bottom: 0;
+    z-index: 50;
+    background: var(--bg-panel);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    display: flex;
+    flex-direction: column;
+    box-shadow: var(--shadow-panel);
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  body.chrome-hidden .drawer {
+    top: env(safe-area-inset-top, 0px);
+  }
+
+  .drawer-left {
+    left: 0;
+    width: min(336px, 90vw);
+    border-right: 1px solid var(--border-soft);
+    transform: translateX(-102%);
+  }
+
+  .drawer-left.open {
+    transform: translateX(0);
+  }
+
+  .drawer-right {
+    right: 0;
+    width: min(420px, 94vw);
+    border-left: 1px solid var(--border-soft);
+    transform: translateX(102%);
+  }
+
+  .drawer-right.open {
+    transform: translateX(0);
+  }
+
+  .drawer-head {
+    flex: 0 0 auto;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .drawer-title {
+    font-family: var(--font-serif);
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .drawer-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* --- Pages Drawer --- */
+  .pages-search-wrap {
+    flex: 0 0 auto;
+    padding: 10px 12px 8px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+
+  .pages-search {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-soft);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 12.5px;
+  }
+
+  .pages-list {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .page-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: var(--radius-md);
+    border: 1px solid transparent;
+    padding: 2px 4px 2px 2px;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+
+  .page-row:hover {
+    background: var(--bg-elevated);
+  }
+
+  .page-row.active {
+    background: var(--accent-acid-tint);
+    border-color: var(--accent-acid-border);
+  }
+
+  .page-row-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: left;
+    background: transparent;
+    border: none;
+    padding: 8px 8px;
+    cursor: pointer;
+  }
+
+  .page-row-title {
+    display: block;
+    font-size: 13.5px;
+    font-weight: 550;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .page-row-sub {
+    display: block;
+    margin-top: 3px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .page-row-copy {
+    flex: 0 0 auto;
+    font-size: 11px;
+    padding: 4px 7px;
+    opacity: 0.72;
+  }
+
+  .page-row:hover .page-row-copy,
+  .page-row.active .page-row-copy {
+    opacity: 1;
+  }
+
+  .pages-empty {
+    padding: 22px 14px;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+  }
+
+  .drawer-foot {
+    flex: 0 0 auto;
+    padding: 10px 14px;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--border-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  /* --- Ask Syke Drawer --- */
+  .peer-picker {
+    flex: 0 0 auto;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .peer-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .peer-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 99px;
+    border: 1px solid var(--border-soft);
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  }
+
+  .peer-pill:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .peer-pill.selected {
+    background: var(--accent-acid-tint);
+    border-color: var(--accent-acid-border);
+    color: var(--text-primary);
+  }
+
+  .peer-pill-meta {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .peer-hint {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .context-chip-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--border-soft);
+    background: var(--bg-elevated);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .context-chip-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ask-thread {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 14px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .ask-empty {
+    margin: auto 8px;
+    text-align: left;
+    font-size: 13.5px;
+    line-height: 1.6;
+    color: var(--text-secondary);
+  }
+
+  .ask-empty strong {
+    display: block;
+    font-family: var(--font-serif);
+    font-size: 16px;
+    color: var(--text-primary);
+    margin-bottom: 6px;
+  }
+
+  .msg {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-width: 100%;
+  }
+
+  .msg-user {
+    align-self: flex-end;
+    max-width: 88%;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-soft);
+    border-radius: 12px 12px 3px 12px;
+    padding: 9px 12px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .msg-syke {
+    align-self: stretch;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-soft);
+    border-radius: 12px;
+    padding: 11px 13px;
+  }
+
+  .msg-syke-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 7px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .msg-syke-author {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-secondary);
+    font-weight: 560;
+  }
+
+  .msg-body {
+    font-size: 13.5px;
+    line-height: 1.6;
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+
+  .msg-body p + p { margin-top: 8px; }
+  .msg-body h3 {
+    font-family: var(--font-serif);
+    font-size: 15px;
+    font-weight: 600;
+    margin: 10px 0 4px;
+    color: var(--text-primary);
+  }
+  .msg-body ul, .msg-body ol {
+    padding-left: 18px;
+    margin: 6px 0;
+  }
+  .msg-body li + li { margin-top: 3px; }
+  .msg-body code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: var(--bg-elevated);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .msg-body pre {
+    margin: 8px 0;
+    padding: 10px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-soft);
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+  .msg-body pre code {
+    background: transparent;
+    padding: 0;
+  }
+
+  .msg-status {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-acid);
+    animation: pulse 1.3s ease-in-out infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 0.35; transform: scale(0.9); }
+    50% { opacity: 1; transform: scale(1.15); }
+  }
+
+  .ask-composer {
+    flex: 0 0 auto;
+    padding: 10px 12px;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--border-soft);
+    background: var(--bg-secondary);
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+  }
+
+  .ask-input {
+    flex: 1 1 auto;
+    min-height: 38px;
+    max-height: 120px;
+    resize: none;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-soft);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 13.5px;
+    line-height: 1.4;
+  }
+
+  .ask-input::placeholder { color: var(--text-muted); }
+
+  /* --- Friend Link Calm Trust Card Popover --- */
+  .trust-popover {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + var(--bar-h) + 8px);
+    right: 12px;
+    width: min(400px, calc(100vw - 24px));
+    max-height: calc(100vh - 80px);
+    overflow-y: auto;
+    z-index: 60;
+    background: var(--bg-panel);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    padding: 20px 20px 16px;
+    box-shadow: var(--shadow-panel);
+  }
+
+  .trust-pop-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .trust-pop-title {
+    font-family: var(--font-serif);
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .trust-points {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 12px 0 4px;
+  }
+
+  .trust-points li {
+    display: flex;
+    gap: 10px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  .trust-points strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .trust-check {
+    color: var(--status-live);
+    font-family: var(--font-mono);
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .proof-grid {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+    padding: 10px;
+    word-break: break-all;
+  }
+
+  .proof-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .proof-key {
+    color: var(--text-muted);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+
+  .proof-grid a {
+    color: var(--accent-acid);
+    text-decoration: none;
+  }
+
+  .proof-grid a:hover { text-decoration: underline; }
+
+  /* --- External Link Toast --- */
   .link-toast {
-    display: none; position: fixed; bottom: 16px; right: 16px; z-index: 20;
-    background: var(--ink); color: #fff; padding: 10px 14px; border-radius: 8px;
-    font-size: 12.5px; max-width: 420px; box-shadow: 0 10px 28px rgba(0,0,0,0.22);
-    gap: 10px; align-items: center;
+    position: fixed;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    right: 16px;
+    z-index: 65;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    padding: 10px 14px;
+    box-shadow: var(--shadow-panel);
+    font-size: 12.5px;
+    max-width: min(420px, calc(100vw - 32px));
+    display: flex;
+    align-items: center;
+    gap: 10px;
   }
-  .link-toast a { color: #93C5FD; word-break: break-all; }
-  .foot {
-    flex: 0 0 auto; border-top: 1px solid var(--border); background: var(--subtle);
-    padding: 5px 14px; font-family: var(--mono); font-size: 10.5px; color: var(--ink-2);
-    display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+
+  .link-toast a {
+    color: var(--accent-acid);
+    word-break: break-all;
   }
-  .foot a { color: var(--blue); text-decoration: none; }
+
+  /* --- Portrait Mobile / iPad Bottom Sheet for Ask Syke --- */
   @media (max-width: 720px) {
-    .workspace { flex-direction: column; }
-    aside.shelf { width: 100%; flex: 0 0 auto; max-height: 180px; border-right: none; border-bottom: 1px solid var(--border); }
+    .page-meta { display: none; }
+    .drawer-right {
+      top: auto;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      width: 100%;
+      height: 68vh;
+      border-left: none;
+      border-top: 1px solid var(--border-strong);
+      border-radius: 16px 16px 0 0;
+      transform: translateY(104%);
+    }
+    .drawer-right.open {
+      transform: translateY(0);
+    }
+    .card {
+      padding: 24px 20px;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 </style>
 </head>
-<body>
-  <header class="bar">
+<body data-mode="home">
+  <!-- Razor-Thin Collapsible Top Bar -->
+  <header class="topbar" id="topbar">
     <div class="bar-left">
-      <span class="dot" id="statusDot"></span>
-      <span class="title" id="pageTitle">Syke Encrypted Viewer</span>
-      <span class="meta" id="pageMeta"></span>
+      <span class="wordmark" aria-label="Syke">Syke<span class="wordmark-dot">.</span></span>
+      <span class="bar-sep" id="barSep" hidden></span>
+      <div class="page-heading" id="pageHeading" hidden>
+        <span class="page-title" id="pageTitle"></span>
+        <span class="page-meta" id="pageMeta"></span>
+      </div>
+      <button class="update-pill" id="pageUpdatePill" hidden>Updated · Reload</button>
     </div>
+
     <div class="bar-right">
-      <span class="badge" id="trustBadge">Zero-server decrypt</span>
-      <button class="btn" id="copyLinkBtn" style="display:none;">Copy Share Link</button>
-      <button class="btn" id="unpairBtn" style="display:none;">Disconnect</button>
+      <!-- Friend Link Mode Controls (STRICT ISOLATION) -->
+      <button class="trust-pill" id="friendTrustBtn" hidden aria-expanded="false" aria-controls="trustPopover">
+        <span class="dot dot-live"></span>
+        <span>Private · Unlocked on your device</span>
+      </button>
+      <button class="btn" id="copyShareLinkBtn" hidden>Copy link</button>
+
+      <!-- Paired Device Controls (NEVER shown on Friend Links) -->
+      <button class="btn" id="pagesDrawerBtn" hidden aria-expanded="false" aria-controls="pagesDrawer">
+        <span>Pages</span>
+        <span class="count-chip" id="pagesCountChip">0</span>
+      </button>
+      <button class="btn" id="askDrawerBtn" hidden aria-expanded="false" aria-controls="askDrawer">
+        <span class="dot" id="askLiveDot"></span>
+        <span>Ask Syke</span>
+      </button>
+
+      <!-- Universal Subtle Controls -->
+      <button class="btn btn-ghost btn-icon" id="themeToggleBtn" title="Switch night / day theme" aria-label="Switch theme">◐</button>
+      <button class="btn btn-ghost btn-icon" id="hideChromeBtn" hidden title="Full-screen reading (hide bar)" aria-label="Hide top bar">▴</button>
     </div>
   </header>
 
-  <div class="workspace">
-    <aside class="shelf" id="shelfAside">
-      <div class="shelf-head">
-        <span>MY PAGES SHELF</span>
-        <button class="btn" id="refreshShelfBtn" style="padding:2px 7px; font-size:11px;">Sync</button>
-      </div>
-      <div class="shelf-list" id="shelfList"></div>
-    </aside>
+  <!-- Whisper-Quiet Floating Restore Pill -->
+  <button class="restore-pill" id="restoreChromeBtn" aria-label="Show Syke controls">
+    <span>Syke<span class="wordmark-dot">.</span></span>
+  </button>
 
-    <div class="main-col">
-      <main class="stage">
-        <div class="panel" id="statusPanel">
-          <h1 id="panelHeading">Open an encrypted Syke page</h1>
-          <p id="panelBody">
-            Open a private Syke share link (<code>#b=...&amp;r=...&amp;k=...</code>) or pair your iPad via <code>syke pair --browser</code> on your Mac.
-            Unlock keys stay strictly inside your browser — your relay only ever sees scrambled bytes.
-          </p>
-          <div class="sas-box" id="sasBox">
-            <div style="font-size:12px; color:var(--ink-2); margin-bottom:4px;">Match this 6-digit safety code on your Mac:</div>
-            <div class="sas-code" id="sasCode">000-000</div>
-          </div>
-          <p id="ipadNote" style="display:none; color:var(--amber);">
-            <strong>iPadOS tip:</strong> Before pairing your personal shelf, tap Share → <strong>Add to Home Screen</strong> first so Safari keeps your device key in standalone app storage.
-          </p>
+  <!-- Full-Screen Main Stage -->
+  <main class="stage">
+    <div class="card-wrap" id="cardWrap">
+      <section class="card" id="statusCard" aria-live="polite">
+        <div class="card-eyebrow" id="cardEyebrow">
+          <span class="dot" id="cardDot"></span>
+          <span id="cardEyebrowText">Private Reader</span>
         </div>
-        <iframe
-          id="sandboxFrame"
-          sandbox="allow-scripts"
-          referrerpolicy="no-referrer"
-          title="Sandboxed Syke Page"
-        ></iframe>
-      </main>
+        <h1 id="cardHeading">Syke<span class="wordmark-dot">.</span></h1>
+        <p id="cardBody">
+          Your private HTML pages and personal machines, unlocked directly on this device.
+        </p>
+        <div class="card-err" id="cardError" hidden></div>
 
-      <section class="ask-drawer" id="askDrawer">
-        <div class="ask-log" id="askLog"><strong>Talk to Syke (your awake compute):</strong> Ask anything — encrypted end-to-end to your paired Mac.</div>
-        <div class="ask-row">
-          <input id="askInput" type="text" placeholder="Ask Syke running on your awake Mac…" />
-          <button class="btn btn-dark" id="askSendBtn">Send E2EE</button>
+        <!-- Pairing 6-Digit Safety Code -->
+        <div class="sas-box" id="sasBox" hidden>
+          <div class="sas-label" id="sasLabel">Confirm this 6-digit code matches your Mac:</div>
+          <div class="sas-code" id="sasCode">000-000</div>
+        </div>
+
+        <!-- iPad Safari -> Home Screen Guided Pairing -->
+        <div id="ipadGuideBox" hidden>
+          <ol class="steps-list">
+            <li class="step-item">
+              <span class="step-num">1</span>
+              <span class="step-text">
+                <strong>Copy your setup code</strong>, then tap Safari's <strong>Share → Add to Home Screen</strong> so iPadOS keeps your link permanently.
+              </span>
+            </li>
+            <li class="step-item">
+              <span class="step-num">2</span>
+              <span class="step-text">
+                Open the <strong>Syke</strong> icon on your Home Screen and paste the code to finish pairing.
+              </span>
+            </li>
+          </ol>
+          <div class="card-actions">
+            <button class="btn btn-accent" id="copyPairCodeBtn">Copy setup code</button>
+            <button class="card-link-btn" id="pairInSafariAnywayBtn">Or link temporarily in Safari only</button>
+          </div>
+        </div>
+
+        <!-- Unlinked `#page=<id>` Handoff -->
+        <div id="handoffBox" hidden>
+          <div class="card-actions">
+            <button class="btn btn-accent" id="copyPageHandoffBtn">Copy page link</button>
+            <button class="btn" id="showLinkBrowserBtn">Link this browser</button>
+          </div>
+        </div>
+
+        <!-- Paste Pairing Code / Link Form (Home Screen PWA & Desktop) -->
+        <div id="pairFormBox">
+          <div class="form-row">
+            <input
+              id="pairCodeInput"
+              class="text-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Paste pairing link or syke-pair-… code"
+            />
+            <button class="btn btn-accent" id="pairSubmitBtn">Link</button>
+          </div>
+        </div>
+
+        <details class="quiet-details" id="howPrivateDetails">
+          <summary>How private pages work</summary>
+          <ul class="trust-points">
+            <li><span class="trust-check">✓</span><span><strong>Unlocked on your device</strong> — your relay only ever stores scrambled bytes and never holds a key.</span></li>
+            <li><span class="trust-check">✓</span><span><strong>Works while your Macs sleep</strong> — saved pages open directly from your encrypted drop-box.</span></li>
+            <li><span class="trust-check">✓</span><span><strong>Isolated reading</strong> — every page runs in a sealed box with zero outbound network access.</span></li>
+          </ul>
+        </details>
+
+        <div class="card-foot">
+          <span>Open-source static viewer (AGPL-3.0)</span>
+          <span>
+            <a href="https://github.com/saxenauts/syke" target="_blank" rel="noopener noreferrer">Audit source</a>
+            · <span id="buildShaCard">local</span>
+          </span>
         </div>
       </section>
     </div>
-  </div>
 
-  <div class="link-toast" id="linkToast">
+    <iframe
+      id="sandboxFrame"
+      sandbox="allow-scripts"
+      referrerpolicy="no-referrer"
+      title="Sandboxed Syke Page"
+    ></iframe>
+  </main>
+
+  <!-- Scrim for Slide-Over Drawers -->
+  <div class="scrim" id="drawerScrim"></div>
+
+  <!-- Left Slide-Over: Saved Pages (Paired Mode Only) -->
+  <aside class="drawer drawer-left" id="pagesDrawer" hidden aria-label="Saved pages">
+    <div class="drawer-head">
+      <span class="drawer-title">Saved pages</span>
+      <div class="drawer-head-actions">
+        <button class="btn btn-ghost" id="syncPagesBtn">Sync</button>
+        <button class="btn btn-ghost btn-icon" id="closePagesBtn" aria-label="Close pages">×</button>
+      </div>
+    </div>
+    <div class="pages-search-wrap">
+      <input id="pagesFilterInput" class="pages-search" type="search" placeholder="Filter by title or machine…" />
+    </div>
+    <div class="pages-list" id="pagesList"></div>
+    <div class="drawer-foot">
+      <span id="pairedFootMeta">Linked device</span>
+      <button class="btn-danger" id="unpairBtn">Disconnect</button>
+    </div>
+  </aside>
+
+  <!-- Right Slide-Over / Bottom Sheet: Multi-Machine Ask Syke (Paired Mode Only) -->
+  <aside class="drawer drawer-right" id="askDrawer" hidden aria-label="Ask Syke">
+    <div class="drawer-head">
+      <span class="drawer-title">Ask Syke</span>
+      <div class="drawer-head-actions">
+        <button class="btn btn-ghost" id="pingPeersBtn" title="Check which Macs are awake">Ping</button>
+        <button class="btn btn-ghost" id="clearAskBtn" title="Clear conversation history">Clear</button>
+        <button class="btn btn-ghost btn-icon" id="closeAskBtn" aria-label="Close Ask Syke">×</button>
+      </div>
+    </div>
+    <div class="peer-picker">
+      <div class="peer-pills" id="peerPills"></div>
+      <div class="peer-hint" id="peerHint">Checking which of your Macs are awake…</div>
+    </div>
+    <div class="context-chip-row" id="contextChipRow" hidden>
+      <span class="context-chip-label" id="contextChipLabel"></span>
+      <button class="btn btn-ghost" id="contextToggleBtn" style="padding:2px 7px; font-size:11px;">Attached</button>
+    </div>
+    <div class="ask-thread" id="askThread"></div>
+    <div class="ask-composer">
+      <textarea
+        id="askInput"
+        class="ask-input"
+        rows="1"
+        placeholder="Ask your awake Syke…"
+      ></textarea>
+      <button class="btn btn-accent" id="askSendBtn">Send</button>
+    </div>
+  </aside>
+
+  <!-- Calm 4-Point Friend Link Trust Card Popover (Friend Link Mode Only) -->
+  <section class="trust-popover" id="trustPopover" hidden aria-label="Privacy verification">
+    <div class="trust-pop-head">
+      <div>
+        <div class="card-eyebrow" style="margin-bottom:4px;">
+          <span class="dot dot-live"></span>
+          <span>Verified locally</span>
+        </div>
+        <div class="trust-pop-title">Private page · Unlocked here</div>
+      </div>
+      <button class="btn btn-ghost btn-icon" id="closeTrustPopBtn" aria-label="Close">×</button>
+    </div>
+    <ul class="trust-points">
+      <li><span class="trust-check">✓</span><span><strong>Unlocked only on your device</strong> — the key came in your link and never went to any server.</span></li>
+      <li><span class="trust-check">✓</span><span><strong>Key cleared from the address bar</strong> — refreshing this tab still works without exposing the key.</span></li>
+      <li><span class="trust-check">✓</span><span><strong>Isolated single snapshot</strong> — runs inside a sealed box with zero network access and zero access to the sender's computer.</span></li>
+      <li><span class="trust-check">✓</span><span><strong>No account, no tracking</strong> — open-source static page with zero third-party scripts or cookies.</span></li>
+    </ul>
+    <details class="quiet-details">
+      <summary>Inspect technical proof</summary>
+      <div class="proof-grid">
+        <div class="proof-row">
+          <span class="proof-key">Verified SHA-256</span>
+          <span id="proofSha">—</span>
+        </div>
+        <div class="proof-row">
+          <span class="proof-key">Cipher &amp; Integrity</span>
+          <span>AES-256-GCM (WebCrypto) + SHA-256 content address</span>
+        </div>
+        <div class="proof-row">
+          <span class="proof-key">Sandbox Isolation</span>
+          <span>Null-origin iframe · sandbox="allow-scripts" · connect-src 'none'</span>
+        </div>
+        <div class="proof-row">
+          <span class="proof-key">Encrypted Storage Host</span>
+          <span id="proofRelay">—</span>
+        </div>
+        <div class="proof-row">
+          <span class="proof-key">Open-Source Build</span>
+          <span>
+            <a id="proofSourceLink" href="https://github.com/saxenauts/syke" target="_blank" rel="noopener noreferrer">github.com/saxenauts/syke</a>
+            · <span id="proofCommit">local</span>
+          </span>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <!-- External Link Confirmation Toast -->
+  <div class="link-toast" id="linkToast" hidden>
     <span>External link: <a id="toastHref" href="#" target="_blank" rel="noopener noreferrer"></a></span>
     <button class="btn" id="toastClose">Close</button>
   </div>
-
-  <footer class="foot">
-    <span>Open-source static viewer (AGPL-3.0) · Decrypts locally in WebCrypto · Isolated null-origin sandbox</span>
-    <span>
-      <a href="https://github.com/saxenauts/syke" target="_blank" rel="noopener noreferrer">Audit source on GitHub</a>
-      · <span id="buildSha">local/dev</span>
-    </span>
-  </footer>
 
   <script type="module" src="./app.js"></script>
 </body>
