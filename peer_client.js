@@ -181,15 +181,7 @@ export function mergeSavedPages(existingCards, incomingCard) {
 
 export async function loadCachedCards() {
   const now = Math.floor(Date.now() / 1000);
-  let cards = await idbGet("saved_pages");
-  if (!Array.isArray(cards) || cards.length === 0) {
-    // Seamless one-time migration from pre-PR3 paired browser storage
-    const legacy = await idbGet("shelf_cards");
-    if (Array.isArray(legacy) && legacy.length > 0) {
-      cards = legacy;
-      await idbSet("saved_pages", cards);
-    }
-  }
+  const cards = await idbGet("saved_pages");
   const list = Array.isArray(cards) ? cards : [];
   let deduped = [];
   for (const c of list) {

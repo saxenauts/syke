@@ -1,6 +1,7 @@
 // Syke Open-Source Full-Screen Viewer — Paired Pages, Multi-Machine Ask & Isolated Friend Links.
 // Zero runtime CDNs. Zero innerHTML. Decrypts locally via WebCrypto inside a null-origin sandbox.
 
+import jsQR from "./vendor/jsqr.mjs";
 import {
   BrowserRelaySocket,
   canonicalMessageType,
@@ -63,13 +64,19 @@ const cardError = document.getElementById("cardError");
 const sasBox = document.getElementById("sasBox");
 const sasLabel = document.getElementById("sasLabel");
 const sasCode = document.getElementById("sasCode");
-const ipadGuideBox = document.getElementById("ipadGuideBox");
-const copyPairCodeBtn = document.getElementById("copyPairCodeBtn");
+const iosGuideBox = document.getElementById("iosGuideBox");
 const pairInSafariAnywayBtn = document.getElementById("pairInSafariAnywayBtn");
+const qrCtaBox = document.getElementById("qrCtaBox");
+const startQrScanBtn = document.getElementById("startQrScanBtn");
+const qrScanBox = document.getElementById("qrScanBox");
+const qrVideo = document.getElementById("qrVideo");
+const qrCanvas = document.getElementById("qrCanvas");
+const qrScanStatus = document.getElementById("qrScanStatus");
+const stopQrScanBtn = document.getElementById("stopQrScanBtn");
 const handoffBox = document.getElementById("handoffBox");
+const openHandoffScanBtn = document.getElementById("openHandoffScanBtn");
 const copyPageHandoffBtn = document.getElementById("copyPageHandoffBtn");
-const showLinkBrowserBtn = document.getElementById("showLinkBrowserBtn");
-const pairFormBox = document.getElementById("pairFormBox");
+const manualCodeDetails = document.getElementById("manualCodeDetails");
 const pairCodeInput = document.getElementById("pairCodeInput");
 const pairSubmitBtn = document.getElementById("pairSubmitBtn");
 const howPrivateDetails = document.getElementById("howPrivateDetails");
@@ -140,6 +147,8 @@ let attachPageContext = true;
 let activeAskTimers = new Map(); // reqId -> timeoutId
 let pendingPairCode = null;
 let currentBuildSha = "";
+let qrStream = null;
+let qrScanTimer = null;
 
 // --- Theme Management (Night Midnight Void / Day Science-Book Paper) ---
 
@@ -510,11 +519,36 @@ function setHeaderPageInfo(title, meta = "") {
   }
 }
 
+function stopQrScanner() {
+  if (qrScanTimer) {
+    clearInterval(qrScanTimer);
+    qrScanTimer = null;
+  }
+  if (qrStream) {
+    for (const track of qrStream.getTracks()) {
+      try {
+        track.stop();
+      } catch {}
+    }
+    qrStream = null;
+  }
+  if (qrVideo) {
+    try {
+      qrVideo.srcObject = null;
+    } catch {}
+  }
+  if (qrScanBox) qrScanBox.hidden = true;
+}
+
 function hideAllCardSubBoxes() {
+  stopQrScanner();
   sasBox.hidden = true;
-  ipadGuideBox.hidden = true;
+  iosGuideBox.hidden = true;
+  qrCtaBox.hidden = true;
+  qrScanBox.hidden = true;
   handoffBox.hidden = true;
-  pairFormBox.hidden = true;
+  manualCodeDetails.hidden = true;
+  manualCodeDetails.open = false;
   howPrivateDetails.hidden = true;
 }
 
@@ -1267,12 +1301,13 @@ function handleSelfRevokedIfNeeded(device, mySession) {
   reconnectPairedFn = null;
   closeAllOverlays();
   hideAllCardSubBoxes();
-  pairFormBox.hidden = false;
+  qrCtaBox.hidden = false;
+  manualCodeDetails.hidden = false;
   showCard({
     eyebrow: "Device disconnected",
     dotState: "warn",
-    heading: "This browser was revoked.",
-    body: "Access for this device was revoked from one of your Macs. Run `syke peers pair --browser` on a Mac to link it again.",
+    heading: "This device was disconnected.",
+    body: "Access for this device was revoked from one of your Macs. Open `Pair phone` on your Mac or run `syke peers pair --browser`, then scan the QR code to link again.",
   });
   return true;
 }
@@ -1656,26 +1691,93 @@ unpairBtn.addEventListener("click", async () => {
   window.location.reload();
 });
 
-// --- Pairing Flow ---
+// --- Built-In Camera QR Scanner & Pairing Flow (Zero Copy-Paste) ---
+
+async function startQrScanner() {
+  stopQrScanner();
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+    manualCodeDetails.hidden = false;
+    manualCodeDetails.open = true;
+    showCard({
+      eyebrow: "Camera unavailable",
+      dotState: "warn",
+      heading: "Camera isn't available here.",
+      body: "Use a browser with camera access on your phone, or enter the pairing code manually below.",
+    });
+    return;
+  }
+
+  qrCtaBox.hidden = true;
+  iosGuideBox.hidden = true;
+  handoffBox.hidden = true;
+  qrScanBox.hidden = false;
+  qrScanStatus.textContent = "Opening camera…";
+
+  try {
+    qrStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } },
+      audio: false,
+    });
+    qrVideo.srcObject = qrStream;
+    await qrVideo.play();
+    qrScanStatus.textContent = "Point at the QR code on your Mac…";
+
+    const ctx = qrCanvas.getContext("2d", { willReadFrequently: true });
+    qrScanTimer = setInterval(() => {
+      if (!qrStream || qrVideo.readyState < 2 || !qrVideo.videoWidth) return;
+      const vw = qrVideo.videoWidth;
+      const vh = qrVideo.videoHeight;
+      const scale = Math.min(1, 640 / Math.max(vw, vh));
+      const w = Math.max(1, Math.floor(vw * scale));
+      const h = Math.max(1, Math.floor(vh * scale));
+      qrCanvas.width = w;
+      qrCanvas.height = h;
+      ctx.drawImage(qrVideo, 0, 0, w, h);
+      const imgData = ctx.getImageData(0, 0, w, h);
+      const found = jsQR(imgData.data, w, h, { inversionAttempts: "attemptBoth" });
+      if (found && found.data) {
+        const candidate = extractInviteCodeFromInput(found.data);
+        if (candidate && candidate.startsWith("syke-pair-")) {
+          stopQrScanner();
+          executePairing(candidate);
+        } else {
+          qrScanStatus.textContent = "Not a Syke pairing QR — point at your Mac screen…";
+        }
+      }
+    }, 110);
+  } catch (err) {
+    stopQrScanner();
+    qrCtaBox.hidden = false;
+    manualCodeDetails.hidden = false;
+    showCard({
+      eyebrow: "Camera access needed",
+      dotState: "warn",
+      heading: "Allow camera access to scan QR.",
+      body: "Allow camera permission in Safari/iOS settings to scan your Mac's QR code, or open manual entry below.",
+      error: (err && err.message) || "",
+    });
+  }
+}
 
 async function executePairing(rawInvite) {
+  stopQrScanner();
   const code = extractInviteCodeFromInput(rawInvite);
   if (!code) {
+    qrCtaBox.hidden = false;
+    manualCodeDetails.hidden = false;
+    manualCodeDetails.open = true;
     showCard({
       eyebrow: "Pairing",
       dotState: "err",
-      heading: "Paste your setup code",
-      body: "Run `syke peers pair --browser` on any linked Mac to get a 3-minute setup code.",
-      error: "Please paste a valid pairing link or syke-pair-… code.",
+      heading: "Invalid pairing code",
+      body: "Scan the QR code from your Mac (`syke peers pair --browser` or `Pair phone` in your Mac's Syke window).",
+      error: "Please scan a valid Syke pairing QR code.",
     });
     return;
   }
 
   setAppMode("pair");
-  ipadGuideBox.hidden = true;
-  handoffBox.hidden = true;
-  pairFormBox.hidden = true;
-  howPrivateDetails.hidden = true;
+  hideAllCardSubBoxes();
   showCard({
     eyebrow: "Linking device",
     dotState: "warn",
@@ -1686,53 +1788,55 @@ async function executePairing(rawInvite) {
   try {
     const paired = await startBrowserPairing(code, ({ sas, hostName }) => {
       sasCode.textContent = sas;
-      sasLabel.textContent = `Verify this exact 6-digit code matches ${hostName}:`;
+      sasLabel.textContent = `Confirm this exact 6-digit code matches ${hostName}:`;
       sasBox.hidden = false;
       showCard({
         eyebrow: "Approve on Mac",
         dotState: "warn",
         heading: `Confirm on ${hostName}`,
-        body: `Approve this device in your terminal on ${hostName} once the code below matches.`,
+        body: `Approve this device on ${hostName} once the 6-digit code matches.`,
       });
     });
     sasBox.hidden = true;
     replaceHashSilently("#/pages");
     await activatePairedViewer(paired);
   } catch (err) {
-    sasBox.hidden = true;
-    pairFormBox.hidden = false;
+    hideAllCardSubBoxes();
+    qrCtaBox.hidden = false;
+    manualCodeDetails.hidden = false;
     showCard({
       eyebrow: "Pairing did not complete",
       dotState: "err",
       heading: "Could not link this device",
-      body: "Run `syke peers pair --browser` on your Mac for a fresh 3-minute code, then paste it below.",
+      body: "Open a fresh 3-minute QR code on your Mac (`syke peers pair --browser` or `Pair phone`), then scan again.",
       error: err.message || String(err),
     });
   }
 }
+
+startQrScanBtn.addEventListener("click", startQrScanner);
+openHandoffScanBtn.addEventListener("click", startQrScanner);
+stopQrScanBtn.addEventListener("click", () => {
+  stopQrScanner();
+  qrCtaBox.hidden = false;
+  manualCodeDetails.hidden = false;
+});
 
 pairSubmitBtn.addEventListener("click", () => executePairing(pairCodeInput.value));
 pairCodeInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") executePairing(pairCodeInput.value);
 });
 
-copyPairCodeBtn.addEventListener("click", () => {
+pairInSafariAnywayBtn.addEventListener("click", () => {
   if (pendingPairCode) {
-    copyTextWithFeedback(pendingPairCode, copyPairCodeBtn, "Copy setup code", "Code copied!");
+    executePairing(pendingPairCode);
+  } else {
+    startQrScanner();
   }
 });
 
-pairInSafariAnywayBtn.addEventListener("click", () => {
-  if (pendingPairCode) executePairing(pendingPairCode);
-});
-
 copyPageHandoffBtn.addEventListener("click", () => {
-  copyTextWithFeedback(window.location.href, copyPageHandoffBtn, "Copy page link", "Link copied!");
-});
-
-showLinkBrowserBtn.addEventListener("click", () => {
-  pairFormBox.hidden = false;
-  pairCodeInput.focus();
+  copyTextWithFeedback(window.location.href, copyPageHandoffBtn, "Copy link", "Copied!");
 });
 
 // --- Sandbox Messaging ---
@@ -1915,19 +2019,20 @@ async function boot() {
     return;
   }
 
-  // Mode 2: Browser / iPad Pairing (`#pair=...`)
+  // Mode 2: Direct QR Scan Link (`#pair=...`)
   if (parsed.pair) {
     pendingPairCode = extractInviteCodeFromInput(parsed.pair);
     if (isIPadOrIOS && !isStandalone) {
-      // Pause BEFORE minting keys so iPadOS doesn't trap keys inside Safari's 7-day ITP sandbox!
+      // Zero copy-paste: guide Add to Home Screen, then scan the QR still showing on Mac!
       setAppMode("pair");
       hideAllCardSubBoxes();
-      ipadGuideBox.hidden = false;
+      iosGuideBox.hidden = false;
+      pairInSafariAnywayBtn.textContent = "Or pair temporarily in Safari";
       showCard({
-        eyebrow: "iPad Home Screen Setup",
+        eyebrow: "iOS Home Screen Setup",
         dotState: "live",
-        heading: "Add Syke to your Home Screen first.",
-        body: "iPadOS gives Home Screen apps their own permanent storage, separate from Safari tabs.",
+        heading: "Add Syke to your Home Screen.",
+        body: "iOS gives Home Screen apps their own permanent storage, separate from Safari tabs. No copy-pasting needed — just scan the same QR after adding.",
       });
       return;
     }
@@ -1935,7 +2040,7 @@ async function boot() {
     return;
   }
 
-  // Mode 3: Already-Paired Device (supports `#page=<id>`, `#/pages`, legacy `#/shelf`, or bare `/`)
+  // Mode 3: Already-Paired Device (supports `#page=<id>`, `#/pages`, or bare `/`)
   try {
     const existing = await loadPairedDevice();
     if (mySession !== sessionGen) return;
@@ -1946,31 +2051,46 @@ async function boot() {
   } catch {}
   if (mySession !== sessionGen) return;
 
-  // Mode 4: Unlinked `#page=<id>` Handoff (e.g., tapped inside Antigravity / Claude / iMessage webview)
+  // Mode 4: Unlinked `#page=<id>` Handoff
   if (parsed.page) {
     setAppMode("handoff");
     hideAllCardSubBoxes();
     handoffBox.hidden = false;
+    manualCodeDetails.hidden = false;
     howPrivateDetails.hidden = false;
     showCard({
       eyebrow: "Private device link",
       dotState: "live",
       heading: "Open this page in your linked Syke app.",
-      body: "This link carries no unlock key in the URL — only your paired Macs and iPad can open it. Copy the link and open it in Safari or your Syke Home Screen app.",
+      body: "This link carries no unlock key in the URL — only your paired devices can unlock it. Scan your Mac's QR code to link this device, or open the link in your Syke Home Screen app.",
     });
     return;
   }
 
-  // Mode 5: Calm Unpaired Home (ready to paste setup code on Home Screen PWA or desktop)
+  // Mode 5: Unpaired Home — iOS Safari gets 2-step Home Screen guide; Home Screen PWA & desktop get instant QR scan!
   setAppMode("home");
   hideAllCardSubBoxes();
-  pairFormBox.hidden = false;
   howPrivateDetails.hidden = false;
+  if (isIPadOrIOS && !isStandalone) {
+    pendingPairCode = null;
+    iosGuideBox.hidden = false;
+    pairInSafariAnywayBtn.textContent = "Or scan QR in Safari temporarily";
+    showCard({
+      eyebrow: "Syke for iPhone & iPad",
+      dotState: "live",
+      heading: "Add Syke to your Home Screen.",
+      body: "Save Syke once to your Home Screen, then point your camera at the QR code on your Mac.",
+    });
+    return;
+  }
+
+  qrCtaBox.hidden = false;
+  manualCodeDetails.hidden = false;
   showCard({
     eyebrow: "Private Reader",
     dotState: "live",
     heading: "Your pages, unlocked on your device.",
-    body: "Open a private friend link, or paste a 3-minute pairing code from `syke peers pair --browser` on your Mac.",
+    body: "Open `pair phone` in Syke on your Mac (or run `syke peers pair --browser`), then point your camera at the QR code.",
   });
 }
 

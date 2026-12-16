@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src https: wss: http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' https://sandbox.mysyke.com; base-uri 'none'; form-action 'none';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:; connect-src https: wss: http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' https://sandbox.mysyke.com; base-uri 'none'; form-action 'none';" />
 <meta name="referrer" content="no-referrer" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -534,6 +534,59 @@
     align-items: center;
     gap: 10px;
     margin-top: 16px;
+  }
+
+  .btn-hero {
+    padding: 11px 18px;
+    font-size: 14px;
+    border-radius: var(--radius-md);
+  }
+
+  /* Built-in QR Camera Viewfinder */
+  .qr-scan-box {
+    margin: 16px 0 4px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--accent-acid-border);
+    background: var(--bg-primary);
+    overflow: hidden;
+  }
+
+  .qr-video-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    max-height: 320px;
+    background: var(--bg-primary);
+    overflow: hidden;
+  }
+
+  .qr-video-wrap video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .qr-reticle {
+    position: absolute;
+    inset: 18%;
+    border: 2px solid var(--accent-acid);
+    border-radius: var(--radius-md);
+    pointer-events: none;
+    box-shadow: 0 0 0 999px var(--bg-scrim);
+  }
+
+  .qr-scan-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    border-top: 1px solid var(--border-soft);
+    background: var(--bg-elevated);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
   }
 
   .card-link-btn {
@@ -1243,38 +1296,58 @@
           <div class="sas-code" id="sasCode">000-000</div>
         </div>
 
-        <!-- iPad Safari -> Home Screen Guided Pairing -->
-        <div id="ipadGuideBox" hidden>
+        <!-- iOS / iPadOS Safari -> Home Screen Guided Onboarding (Zero Copy-Paste) -->
+        <div id="iosGuideBox" hidden>
           <ol class="steps-list">
             <li class="step-item">
               <span class="step-num">1</span>
               <span class="step-text">
-                <strong>Copy your setup code</strong>, then tap Safari's <strong>Share → Add to Home Screen</strong> so iPadOS keeps your link permanently.
+                Tap Safari's <strong>Share → Add to Home Screen</strong> so iOS keeps your Syke app linked permanently.
               </span>
             </li>
             <li class="step-item">
               <span class="step-num">2</span>
               <span class="step-text">
-                Open the <strong>Syke</strong> icon on your Home Screen and paste the code to finish pairing.
+                Open the <strong>Syke</strong> icon on your Home Screen and tap <strong>Scan QR on your Mac</strong>.
               </span>
             </li>
           </ol>
           <div class="card-actions">
-            <button class="btn btn-accent" id="copyPairCodeBtn">Copy setup code</button>
-            <button class="card-link-btn" id="pairInSafariAnywayBtn">Or link temporarily in Safari only</button>
+            <button class="card-link-btn" id="pairInSafariAnywayBtn">Or pair temporarily in Safari</button>
+          </div>
+        </div>
+
+        <!-- Primary QR Scan CTA (Home Screen PWA & Desktop) -->
+        <div id="qrCtaBox" hidden>
+          <div class="card-actions">
+            <button class="btn btn-accent btn-hero" id="startQrScanBtn">Scan QR on your Mac</button>
+          </div>
+        </div>
+
+        <!-- Live Camera QR Viewfinder (100% Offline jsQR) -->
+        <div class="qr-scan-box" id="qrScanBox" hidden>
+          <div class="qr-video-wrap">
+            <video id="qrVideo" playsinline autoplay muted></video>
+            <div class="qr-reticle" aria-hidden="true"></div>
+          </div>
+          <canvas id="qrCanvas" hidden></canvas>
+          <div class="qr-scan-foot">
+            <span id="qrScanStatus">Point at the QR code on your Mac…</span>
+            <button class="btn btn-ghost" id="stopQrScanBtn">Cancel</button>
           </div>
         </div>
 
         <!-- Unlinked `#page=<id>` Handoff -->
         <div id="handoffBox" hidden>
           <div class="card-actions">
-            <button class="btn btn-accent" id="copyPageHandoffBtn">Copy page link</button>
-            <button class="btn" id="showLinkBrowserBtn">Link this browser</button>
+            <button class="btn btn-accent btn-hero" id="openHandoffScanBtn">Scan QR on your Mac</button>
+            <button class="btn" id="copyPageHandoffBtn">Copy link</button>
           </div>
         </div>
 
-        <!-- Paste Pairing Code / Link Form (Home Screen PWA & Desktop) -->
-        <div id="pairFormBox">
+        <!-- Quiet Manual Code Fallback (Tucked Away for Camera-less Desktops) -->
+        <details class="quiet-details" id="manualCodeDetails" hidden>
+          <summary>Enter pairing code manually</summary>
           <div class="form-row">
             <input
               id="pairCodeInput"
@@ -1286,7 +1359,7 @@
             />
             <button class="btn btn-accent" id="pairSubmitBtn">Link</button>
           </div>
-        </div>
+        </details>
 
         <details class="quiet-details" id="howPrivateDetails">
           <summary>How private pages work</summary>
