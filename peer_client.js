@@ -902,7 +902,9 @@ export async function loadPairedDevice() {
   return await idbGet("paired_device");
 }
 
-export function wrapAndSendEnvelope(sock, paired, receiverPubkey, msgType, payload, ttlS = 3600) {
+const PAGE_DELETE_TTL_S = 7 * 86400;
+
+export function wrapEnvelope(paired, receiverPubkey, msgType, payload, ttlS = 3600) {
   const sk = hexToBytes(paired.skHex);
   const envId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
   const canonType = canonicalMessageType(msgType);
@@ -922,9 +924,101 @@ export function wrapAndSendEnvelope(sock, paired, receiverPubkey, msgType, paylo
     tags: [],
     content: JSON.stringify(envelope),
   };
-  const gw = nip59.wrapEvent(rumor, sk, receiverPubkey);
-  sock.sendEvent(gw);
+  const event = nip59.wrapEvent(rumor, sk, receiverPubkey);
+  return { envId, event };
+}
+
+export function wrapAndSendEnvelope(sock, paired, receiverPubkey, msgType, payload, ttlS = 3600) {
+  const { envId, event } = wrapEnvelope(paired, receiverPubkey, msgType, payload, ttlS);
+  sock.sendEvent(event);
   return envId;
+}
+
+function collectPeerPubkeys(paired) {
+  if (!paired || typeof paired !== "object") return [];
+  const selfPk = String(paired.devicePubkey || "").trim().toLowerCase();
+  const revoked = new Set();
+  if (paired.revokedPubkeys) {
+    for (const r of paired.revokedPubkeys) {
+      const lc = String(r || "").trim().toLowerCase();
+      if (lc) revoked.add(lc);
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  const add = (raw) => {
+    const pk = String(raw || "").trim().toLowerCase();
+    if (!pk || pk === selfPk || revoked.has(pk) || seen.has(pk)) return;
+    seen.add(pk);
+    out.push(pk);
+  };
+
+  const peers = paired.peers;
+  if (Array.isArray(peers)) {
+    for (const entry of peers) {
+      if (typeof entry === "string") {
+        add(entry);
+      } else if (entry && typeof entry === "object") {
+        add(entry.pubkey || entry.device_pubkey || entry.pk);
+      }
+    }
+  } else if (peers && typeof peers === "object") {
+    for (const [k, v] of Object.entries(peers)) {
+      if (v && typeof v === "object") {
+        add(v.pubkey || v.device_pubkey || v.pk || k);
+      } else {
+        add(k);
+      }
+    }
+  } else {
+    if (paired.devices && typeof paired.devices === "object") {
+      for (const [k, v] of Object.entries(paired.devices)) {
+        add((v && typeof v === "object" && (v.pubkey || v.device_pubkey)) || k);
+      }
+    }
+    if (paired.hostPubkey) {
+      add(paired.hostPubkey);
+    }
+  }
+  return out;
+}
+
+export async function sendPageDelete(sock, paired, cardId, sha256 = "") {
+  const peerPubkeys = collectPeerPubkeys(paired);
+  const totalPeers = peerPubkeys.length;
+  const cleanCardId = String(cardId || "").trim();
+  const cleanSha = String(sha256 || "").trim();
+  if (!totalPeers || (!cleanCardId && !cleanSha)) {
+    return { sentCount: 0, totalPeers };
+  }
+  if (!sock || typeof sock.sendEvent !== "function" || !paired || !paired.skHex) {
+    return { sentCount: 0, totalPeers };
+  }
+  if (
+    typeof sock.ensureConnected === "function" &&
+    !sock._closedExplicitly &&
+    typeof WebSocket !== "undefined" &&
+    (!sock.ws || sock.ws.readyState !== WebSocket.OPEN)
+  ) {
+    try {
+      await sock.ensureConnected(2500);
+    } catch {
+      return { sentCount: 0, totalPeers };
+    }
+  }
+  const payload = {
+    card_id: cleanCardId,
+    sha256: cleanSha,
+  };
+  let sentCount = 0;
+  for (const peerPk of peerPubkeys) {
+    try {
+      const { event } = wrapEnvelope(paired, peerPk, "page/delete", payload, PAGE_DELETE_TTL_S);
+      sock.sendEvent(event);
+      sentCount += 1;
+    } catch {}
+  }
+  return { sentCount, totalPeers };
 }
 
 export function sendPeerPing(sock, paired, receiverPubkey, pingId) {

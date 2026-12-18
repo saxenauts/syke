@@ -26,6 +26,7 @@ import {
   savePeerRoster,
   saveRevokedPubkeys,
   saveSeenIds,
+  sendPageDelete,
   sendPeerPing,
   sendTaskCancel,
   startBrowserPairing,
@@ -59,6 +60,7 @@ const pagesDrawerBtn = document.getElementById("pagesDrawerBtn");
 const pagesCountChip = document.getElementById("pagesCountChip");
 const askDrawerBtn = document.getElementById("askDrawerBtn");
 const askLiveDot = document.getElementById("askLiveDot");
+const removePageBtn = document.getElementById("removePageBtn");
 const themeToggleBtn = document.getElementById("themeToggleBtn");
 const hideChromeBtn = document.getElementById("hideChromeBtn");
 const restoreChromeBtn = document.getElementById("restoreChromeBtn");
@@ -596,6 +598,11 @@ function renderSafeMarkdown(container, rawText) {
 
 // --- Mode & Surface Helpers ---
 
+function updateRemovePageBtnVisibility() {
+  if (!removePageBtn) return;
+  removePageBtn.hidden = !(appMode === "paired" && Boolean(activeCard));
+}
+
 function setAppMode(mode) {
   appMode = mode;
   document.body.dataset.mode = mode;
@@ -608,6 +615,7 @@ function setAppMode(mode) {
   askDrawerBtn.hidden = !isPaired;
   pagesDrawer.hidden = !isPaired;
   askDrawer.hidden = !isPaired;
+  updateRemovePageBtnVisibility();
   if (mobileTabbar) mobileTabbar.hidden = !isPaired;
   if (mobileBackBtn) mobileBackBtn.hidden = true;
   if (isPaired) {
@@ -747,6 +755,7 @@ function teardownSession() {
   pairedDevice = null;
   activeCard = null;
   activeShareUrl = null;
+  updateRemovePageBtnVisibility();
   pendingDeepLinkPageId = null;
   pendingPostPairPageId = null;
   pendingUpdatedCard = null;
@@ -948,6 +957,7 @@ async function openSavedPageCard(card, { updateHash = true, closeDrawer = true }
   if (!card || !card.sha256 || !card.key_b64url) return;
   activeCard = card;
   pendingDeepLinkPageId = null;
+  updateRemovePageBtnVisibility();
   const pid = cardKey(card);
   await saveLastPageId(pid);
   if (updateHash) {
@@ -996,6 +1006,136 @@ function openPageByIdFromChat(pageId) {
   if (reconnectPairedFn) {
     reconnectPairedFn({ forceReconnect: false });
   }
+}
+
+function getAllPairedPeerPubkeys() {
+  const seen = new Set();
+  const out = [];
+  const selfPk = String((pairedDevice && pairedDevice.devicePubkey) || "").toLowerCase();
+  const add = (raw) => {
+    const lc = String(raw || "").trim().toLowerCase();
+    if (!lc || lc === selfPk || revokedPubkeys.has(lc) || seen.has(lc)) return;
+    seen.add(lc);
+    out.push(lc);
+  };
+  const devices = (peerRoster && peerRoster.devices) || {};
+  for (const [pk, info] of Object.entries(devices)) {
+    add((info && typeof info === "object" && info.pubkey) || pk);
+  }
+  if (pairedDevice && pairedDevice.hostPubkey) {
+    add(pairedDevice.hostPubkey);
+  }
+  return out;
+}
+
+async function evictSavedPageLocally(targetId, targetSha = "") {
+  const mySession = sessionGen;
+  const cleanId = String(targetId || "").trim().toLowerCase();
+  const cleanSha = String(targetSha || "").trim().toLowerCase();
+  if (!cleanId && !cleanSha) return false;
+
+  const matchesTarget = (c) =>
+    Boolean(
+      c &&
+        ((cleanSha && String(c.sha256 || "").toLowerCase() === cleanSha) ||
+          (cleanId && cardKey(c).toLowerCase() === cleanId))
+    );
+
+  const removedIdx = savedPages.findIndex(matchesTarget);
+  const wasActive = Boolean(activeCard && matchesTarget(activeCard));
+
+  if (pendingUpdatedCard && matchesTarget(pendingUpdatedCard)) {
+    pendingUpdatedCard = null;
+    pageUpdatePill.hidden = true;
+  }
+  if (
+    pendingDeepLinkPageId &&
+    ((cleanId && pendingDeepLinkPageId.toLowerCase() === cleanId) ||
+      (cleanSha && cleanSha.startsWith(pendingDeepLinkPageId.toLowerCase())))
+  ) {
+    pendingDeepLinkPageId = null;
+  }
+
+  savedPages = savedPages.filter((c) => !matchesTarget(c));
+  await saveCachedCards(savedPages);
+  if (mySession !== sessionGen) return false;
+
+  renderPagesList();
+  if (askDrawer.classList.contains("open")) {
+    renderAskThread();
+  }
+
+  if (wasActive) {
+    activeCard = null;
+    pendingUpdatedCard = null;
+    pageUpdatePill.hidden = true;
+    blobReqGen += 1;
+    pendingHtml = null;
+    pendingRenderNonce = null;
+
+    const now = Math.floor(Date.now() / 1000);
+    const remaining = savedPages.filter((c) => !c.expires_at || Number(c.expires_at) > now);
+    if (remaining.length > 0) {
+      const nextIdx = removedIdx >= 0 ? Math.min(removedIdx, remaining.length - 1) : 0;
+      openSavedPageCard(remaining[nextIdx], { updateHash: true, closeDrawer: false });
+    } else {
+      attachPageContext = false;
+      await saveLastPageId("");
+      if (mySession !== sessionGen) return false;
+      sandboxFrame.style.display = "none";
+      sandboxFrame.src = "about:blank";
+      replaceHashSilently(`${window.location.pathname}#/pages`);
+      updateRemovePageBtnVisibility();
+      renderAskContextChip();
+      renderPeerPicker();
+      const devName = (pairedDevice && pairedDevice.deviceName) || "Browser";
+      setHeaderPageInfo("Saved pages", devName);
+      hideAllCardSubBoxes();
+      howPrivateDetails.hidden = false;
+      showCard({
+        eyebrow: `Linked · ${devName}`,
+        dotState: "live",
+        heading: "Ready for your pages.",
+        body: "Save any HTML page on a paired machine with `syke page save ./index.html`, or open Ask Syke.",
+      });
+    }
+  } else {
+    updateRemovePageBtnVisibility();
+  }
+
+  return removedIdx >= 0 || wasActive;
+}
+
+async function removeSavedPage(pageId) {
+  if (appMode !== "paired") return false;
+  const card = findCardByPageId(pageId);
+  if (!card) return false;
+  const cid = cardKey(card);
+  const sha = String(card.sha256 || "");
+  const title = String(card.title || "Untitled");
+  if (
+    !window.confirm(
+      `Remove "${title}" from Syke across your devices?\n\nYour original file on disk stays untouched.`
+    )
+  ) {
+    return false;
+  }
+
+  await evictSavedPageLocally(cid, sha);
+  const pairedState = pairedDevice
+    ? { ...pairedDevice, peers: getAllPairedPeerPubkeys() }
+    : null;
+  if (pairedState) {
+    await sendPageDelete(activeSocket, pairedState, cid, sha);
+  }
+  return true;
+}
+
+if (removePageBtn) {
+  removePageBtn.addEventListener("click", () => {
+    if (appMode !== "paired" || !activeCard) return;
+    removeSavedPage(cardKey(activeCard));
+  });
 }
 
 function renderPagesList() {
@@ -1059,8 +1199,20 @@ function renderPagesList() {
       copyTextWithFeedback(url, copyBtn, "Copy", "Copied");
     });
 
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn page-row-remove";
+    removeBtn.textContent = "×";
+    removeBtn.title = `Remove "${String(card.title || "Untitled")}" across your devices`;
+    removeBtn.setAttribute("aria-label", `Remove ${String(card.title || "Untitled")}`);
+    removeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeSavedPage(cid);
+    });
+
     row.appendChild(mainBtn);
     row.appendChild(copyBtn);
+    row.appendChild(removeBtn);
     pagesList.appendChild(row);
   }
 }
@@ -2503,13 +2655,7 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
       if (type === "page/delete" && payload) {
         const targetSha = String(payload.sha256 || "").toLowerCase();
         const targetId = String(payload.card_id || "").toLowerCase();
-        savedPages = savedPages.filter(
-          (c) =>
-            (!targetSha || String(c.sha256 || "").toLowerCase() !== targetSha) &&
-            (!targetId || cardKey(c).toLowerCase() !== targetId)
-        );
-        await saveCachedCards(savedPages);
-        renderPagesList();
+        await evictSavedPageLocally(targetId, targetSha);
         return;
       }
 

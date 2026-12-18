@@ -290,6 +290,24 @@
     color: var(--status-err);
   }
 
+  .btn-remove {
+    background: transparent;
+    border-color: var(--border-soft);
+    color: var(--text-secondary);
+  }
+
+  .btn-remove:hover,
+  .btn-remove:focus-visible {
+    background: var(--status-err-tint);
+    border-color: var(--status-err);
+    color: var(--status-err);
+  }
+
+  .btn-remove:focus-visible {
+    outline: 2px solid var(--status-err);
+    outline-offset: 1px;
+  }
+
   .count-chip {
     font-family: var(--font-mono);
     font-size: 10.5px;
@@ -870,6 +888,37 @@
   .page-row:hover .page-row-copy,
   .page-row.active .page-row-copy {
     opacity: 1;
+  }
+
+  .page-row-remove {
+    flex: 0 0 auto;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    font-size: 14px;
+    line-height: 1;
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-muted);
+    opacity: 0.65;
+  }
+
+  .page-row:hover .page-row-remove,
+  .page-row.active .page-row-remove {
+    opacity: 1;
+  }
+
+  .page-row-remove:hover,
+  .page-row-remove:focus-visible {
+    opacity: 1;
+    background: var(--status-err-tint);
+    border-color: var(--status-err);
+    color: var(--status-err);
+  }
+
+  .page-row-remove:focus-visible {
+    outline: 2px solid var(--status-err);
+    outline-offset: 1px;
   }
 
   .pages-empty {
@@ -1557,9 +1606,16 @@
     }
 
     .btn-stop,
+    .btn-remove,
     .msg-queued-action {
       min-height: 32px;
       padding: 5px 10px;
+    }
+
+    .page-row-remove {
+      min-width: 32px;
+      min-height: 32px;
+      opacity: 0.85;
     }
 
     .msg-queued-action {
@@ -1692,6 +1748,7 @@
         <span class="dot" id="askLiveDot"></span>
         <span>Ask Syke</span>
       </button>
+      <button class="btn btn-remove" id="removePageBtn" type="button" hidden title="Remove saved page across your devices">Remove</button>
 
       <!-- Universal Subtle Controls -->
       <button class="btn btn-ghost btn-icon" id="themeToggleBtn" title="Switch night / day theme" aria-label="Switch theme">◐</button>
