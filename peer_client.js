@@ -791,8 +791,17 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
 
   return new Promise((resolve, reject) => {
     const deadlineMs = Math.max(5000, inv.expiresAt * 1000 - Date.now());
-    const timer = setTimeout(() => {
+    let resendTimer = null;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (resendTimer !== null) {
+        clearInterval(resendTimer);
+        resendTimer = null;
+      }
       sock.close();
+    };
+    const timer = setTimeout(() => {
+      cleanup();
       reject(new Error("Timed out waiting for approval on your paired machine."));
     }, deadlineMs);
 
@@ -876,12 +885,10 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
         }
         await savePeerRoster({ rosterSeq, devices: initialDevices });
 
-        clearTimeout(timer);
-        sock.close();
+        cleanup();
         resolve(paired);
       } catch (err) {
-        clearTimeout(timer);
-        sock.close();
+        cleanup();
         reject(
           new Error(
             (err && err.message) ||
@@ -893,6 +900,15 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
 
     sock.subscribe("pair-wait", { kinds: [PAIR_EVENT_KIND], "#p": [pk], limit: 10 });
     sock.sendEvent(reqEvt);
+    // Ephemeral kind:21059 events are not stored by relays; re-broadcast every 2.5s until
+    // approved so a host that finishes connecting slightly later still catches it (host deduplicates by id).
+    resendTimer = setInterval(() => {
+      try {
+        if (sock.ws && sock.ws.readyState === WebSocket.OPEN) {
+          sock.sendEvent(reqEvt);
+        }
+      } catch {}
+    }, 2500);
   });
 }
 
