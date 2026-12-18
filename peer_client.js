@@ -391,7 +391,9 @@ export function extractInviteCodeFromInput(rawInput) {
 export function decodePairingCode(code) {
   const clean = extractInviteCodeFromInput(code);
   if (!clean.startsWith(INVITE_PREFIX)) {
-    throw new Error("Invalid pairing code (scan a fresh QR from `syke peers pair --browser`)");
+    throw new Error(
+      "Invalid pairing code (create a fresh link or code via Pair device or `syke peers pair --browser`)"
+    );
   }
   const buf = b64urlDecodeBytes(clean.slice(INVITE_PREFIX.length));
   if (buf.length < 47 || buf[0] !== 2) {

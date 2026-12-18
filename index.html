@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:; connect-src https: wss: http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self' https://sandbox.mysyke.com; base-uri 'none'; form-action 'none';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:; connect-src https: wss: http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*; frame-src 'self'; base-uri 'none'; form-action 'none';" />
 <meta name="referrer" content="no-referrer" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -33,10 +33,10 @@
     --accent-acid-tint: rgba(204, 255, 0, 0.12);
     --accent-acid-border: rgba(204, 255, 0, 0.34);
     --acid-text-glow: 0 0 10px rgba(204, 255, 0, 0.40);
-    --status-live: #4ADE80;
-    --status-live-tint: rgba(74, 222, 128, 0.12);
-    --status-warn: #FBBF24;
-    --status-warn-tint: rgba(251, 191, 36, 0.12);
+    --status-live: var(--accent-acid);
+    --status-live-tint: var(--accent-acid-tint);
+    --status-warn: #94A3B8;
+    --status-warn-tint: rgba(148, 163, 184, 0.12);
     --status-err: #F87171;
     --status-err-tint: rgba(248, 113, 113, 0.12);
     --page-canvas: #FFFFFF;
@@ -67,10 +67,10 @@
     --accent-acid-tint: rgba(43, 76, 196, 0.08);
     --accent-acid-border: rgba(43, 76, 196, 0.30);
     --acid-text-glow: none;
-    --status-live: #15803D;
-    --status-live-tint: rgba(21, 128, 61, 0.10);
-    --status-warn: #B45309;
-    --status-warn-tint: rgba(180, 83, 9, 0.10);
+    --status-live: var(--accent-acid);
+    --status-live-tint: var(--accent-acid-tint);
+    --status-warn: #4A5A78;
+    --status-warn-tint: rgba(74, 90, 120, 0.10);
     --status-err: #B91C1C;
     --status-err-tint: rgba(185, 28, 28, 0.10);
     --page-canvas: #FFFFFF;
@@ -201,6 +201,7 @@
     font-size: 12px;
     font-weight: 520;
     line-height: 1.2;
+    text-decoration: none;
     cursor: pointer;
     white-space: nowrap;
     transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
@@ -306,7 +307,7 @@
     flex-shrink: 0;
   }
 
-  .dot-live { background: var(--status-live); }
+  .dot-live { background: var(--status-live); box-shadow: var(--acid-text-glow); }
   .dot-warn { background: var(--status-warn); }
   .dot-err { background: var(--status-err); }
 
@@ -567,6 +568,27 @@
     padding: 11px 18px;
     font-size: 14px;
     border-radius: var(--radius-md);
+  }
+
+  .card .card-hint {
+    margin-top: 10px;
+    margin-bottom: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-muted);
+  }
+
+  .card .manual-code-guide {
+    margin-top: 10px;
+    margin-bottom: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+  }
+
+  .card .manual-code-guide strong {
+    color: var(--text-primary);
+    font-weight: 600;
   }
 
   /* Built-in QR Camera Viewfinder */
@@ -1414,6 +1436,20 @@
       gap: 6px;
     }
 
+    .trust-pill {
+      max-width: 140px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .trust-pill > span:last-child {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
     /* Move Pages & Ask out of crammed top bar into thumb-reachable bottom tabs */
     body[data-mode="paired"] #pagesDrawerBtn,
     body[data-mode="paired"] #askDrawerBtn {
@@ -1709,12 +1745,30 @@
           </div>
         </div>
 
-        <!-- Primary QR Scan CTA (PWA, Android, iOS & Desktop) -->
+        <!-- Primary QR Scan CTA (Phone & Tablet only) -->
         <div id="qrCtaBox" hidden>
           <div class="card-actions">
             <button class="btn btn-accent btn-hero" id="startQrScanBtn">Scan pairing QR</button>
             <button class="btn btn-hero" id="installPwaBtn" hidden>Install app</button>
           </div>
+        </div>
+
+        <!-- Desktop Handoff & Browser Linking CTA (Desktop only — never shows webcam QR) -->
+        <div id="desktopCtaBox" hidden>
+          <div class="card-actions">
+            <a
+              class="btn btn-accent btn-hero"
+              id="openLocalSykeLink"
+              href="http://127.0.0.1:8765/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >Open on this computer</a>
+            <button class="btn btn-hero" id="desktopLinkBrowserBtn" type="button">Link this browser</button>
+            <button class="btn btn-ghost" id="desktopCopyPageLinkBtn" type="button" hidden>Copy link</button>
+          </div>
+          <p class="card-hint" id="desktopLocalHint">
+            Using a custom port or Syke not running here? Run <code>syke setup web --open</code> in a terminal.
+          </p>
         </div>
 
         <!-- Live Camera QR Viewfinder (100% Offline jsQR) -->
@@ -1730,7 +1784,7 @@
           </div>
         </div>
 
-        <!-- Unlinked `#page=<id>` Handoff -->
+        <!-- Unlinked `#page=<id>` Handoff (Phone & Tablet) -->
         <div id="handoffBox" hidden>
           <div class="card-actions">
             <button class="btn btn-accent btn-hero" id="openHandoffScanBtn">Scan pairing QR</button>
@@ -1738,9 +1792,12 @@
           </div>
         </div>
 
-        <!-- Quiet Manual Code Fallback (Tucked Away for Camera-less Desktops) -->
+        <!-- Manual Pairing Code Form (Direct on Desktop, Quiet Fallback on Phone & Tablet) -->
         <details class="quiet-details" id="manualCodeDetails" hidden>
-          <summary>Enter pairing code manually</summary>
+          <summary id="manualCodeSummary">Enter pairing code manually</summary>
+          <p class="manual-code-guide" id="manualCodeGuide" hidden>
+            On a computer running Syke, open <code>http://127.0.0.1:8765</code> → <strong>Pair device</strong> → <strong>Other browser</strong> (or run <code>syke peers pair --browser</code>), then paste the link or <code>sp2_…</code> code here.
+          </p>
           <div class="form-row">
             <input
               id="pairCodeInput"

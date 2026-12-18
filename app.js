@@ -78,6 +78,10 @@ const pairInSafariAnywayBtn = document.getElementById("pairInSafariAnywayBtn");
 const qrCtaBox = document.getElementById("qrCtaBox");
 const startQrScanBtn = document.getElementById("startQrScanBtn");
 const installPwaBtn = document.getElementById("installPwaBtn");
+const desktopCtaBox = document.getElementById("desktopCtaBox");
+const openLocalSykeLink = document.getElementById("openLocalSykeLink");
+const desktopLinkBrowserBtn = document.getElementById("desktopLinkBrowserBtn");
+const desktopCopyPageLinkBtn = document.getElementById("desktopCopyPageLinkBtn");
 const qrScanBox = document.getElementById("qrScanBox");
 const qrVideo = document.getElementById("qrVideo");
 const qrCanvas = document.getElementById("qrCanvas");
@@ -87,6 +91,8 @@ const handoffBox = document.getElementById("handoffBox");
 const openHandoffScanBtn = document.getElementById("openHandoffScanBtn");
 const copyPageHandoffBtn = document.getElementById("copyPageHandoffBtn");
 const manualCodeDetails = document.getElementById("manualCodeDetails");
+const manualCodeSummary = document.getElementById("manualCodeSummary");
+const manualCodeGuide = document.getElementById("manualCodeGuide");
 const pairCodeInput = document.getElementById("pairCodeInput");
 const pairSubmitBtn = document.getElementById("pairSubmitBtn");
 const howPrivateDetails = document.getElementById("howPrivateDetails");
@@ -149,6 +155,7 @@ let pairedDevice = null;
 let savedPages = [];
 let activeCard = null;
 let pendingDeepLinkPageId = null;
+let pendingPostPairPageId = null;
 let pendingUpdatedCard = null;
 let reconnectPairedFn = null;
 let pass0FallbackTimer = null;
@@ -182,6 +189,45 @@ const WORKING_TIMEOUT_MS = 180_000;
 
 function isMobileViewport() {
   return window.matchMedia && window.matchMedia("(max-width: 720px)").matches;
+}
+
+function isMobileOrTabletDevice() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  if (/iPad|iPhone|iPod|Android|Mobile|Tablet|Silk|Kindle|IEMobile/i.test(ua)) {
+    return true;
+  }
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.platform === "MacIntel" &&
+    Number(navigator.maxTouchPoints || 0) > 1
+  ) {
+    return true;
+  }
+  const hasCoarse = Boolean(
+    typeof window !== "undefined" &&
+      window.matchMedia &&
+      window.matchMedia("(pointer: coarse)").matches
+  );
+  const hasAnyFine = Boolean(
+    typeof window !== "undefined" &&
+      window.matchMedia &&
+      window.matchMedia("(any-pointer: fine)").matches
+  );
+  return hasCoarse && !hasAnyFine;
+}
+
+function buildLocalSykeUrl(pageId = "") {
+  const clean = String(pageId || "").trim();
+  if (
+    clean &&
+    /^[A-Za-z0-9_.-]{6,64}$/.test(clean) &&
+    !clean.startsWith(".") &&
+    !clean.endsWith(".") &&
+    !clean.includes("..")
+  ) {
+    return `http://127.0.0.1:8765/#page=${encodeURIComponent(clean)}`;
+  }
+  return "http://127.0.0.1:8765/";
 }
 
 function setMobileView(view) {
@@ -639,11 +685,43 @@ function hideAllCardSubBoxes() {
   sasBox.hidden = true;
   iosGuideBox.hidden = true;
   qrCtaBox.hidden = true;
+  desktopCtaBox.hidden = true;
+  desktopCopyPageLinkBtn.hidden = true;
   qrScanBox.hidden = true;
   handoffBox.hidden = true;
   manualCodeDetails.hidden = true;
   manualCodeDetails.open = false;
+  manualCodeGuide.hidden = true;
   howPrivateDetails.hidden = true;
+}
+
+function showUnpairedControls({ pageId = null, openManualOnDesktop = true } = {}) {
+  if (!isMobileOrTabletDevice()) {
+    qrCtaBox.hidden = true;
+    handoffBox.hidden = true;
+    iosGuideBox.hidden = true;
+    desktopCtaBox.hidden = false;
+    openLocalSykeLink.href = buildLocalSykeUrl(pageId);
+    desktopCopyPageLinkBtn.hidden = !pageId;
+    manualCodeSummary.textContent = "Link this browser with a pairing code";
+    manualCodeGuide.hidden = false;
+    manualCodeDetails.hidden = false;
+    manualCodeDetails.open = Boolean(openManualOnDesktop);
+    return;
+  }
+  desktopCtaBox.hidden = true;
+  desktopCopyPageLinkBtn.hidden = true;
+  manualCodeSummary.textContent = "Enter pairing code manually";
+  manualCodeGuide.hidden = true;
+  manualCodeDetails.hidden = false;
+  manualCodeDetails.open = false;
+  if (pageId) {
+    handoffBox.hidden = false;
+    qrCtaBox.hidden = true;
+  } else {
+    qrCtaBox.hidden = false;
+    handoffBox.hidden = true;
+  }
 }
 
 function teardownSession() {
@@ -670,6 +748,7 @@ function teardownSession() {
   activeCard = null;
   activeShareUrl = null;
   pendingDeepLinkPageId = null;
+  pendingPostPairPageId = null;
   pendingUpdatedCard = null;
   pendingHtml = null;
   pendingRenderNonce = null;
@@ -681,11 +760,23 @@ function teardownSession() {
   setHeaderPageInfo("");
 }
 
+function generateSandboxNonce() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return toHex(bytes);
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`.slice(
+    0,
+    36
+  );
+}
+
 function deliverHtmlToSandbox(html) {
-  const nonce =
-    crypto.randomUUID
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const nonce = generateSandboxNonce();
   pendingHtml = html;
   pendingRenderNonce = nonce;
   renderSeq += 1;
@@ -2098,13 +2189,15 @@ function handleSelfRevokedIfNeeded(device, mySession) {
   reconnectPairedFn = null;
   closeAllOverlays();
   hideAllCardSubBoxes();
-  qrCtaBox.hidden = false;
-  manualCodeDetails.hidden = false;
+  const isMobile = isMobileOrTabletDevice();
+  showUnpairedControls({ pageId: pendingPostPairPageId || null, openManualOnDesktop: true });
   showCard({
     eyebrow: "Device disconnected",
     dotState: "warn",
     heading: "This device was disconnected.",
-    body: "Access for this device was revoked from a paired machine. Run `syke peers pair --browser` on your machine, then scan the QR code to link again.",
+    body: isMobile
+      ? "Access for this device was revoked from a paired machine. Run `syke peers pair --browser` on your machine, then scan the QR code to link again."
+      : "Access for this device was revoked from a paired machine. Open Syke on this computer, or paste a fresh pairing link below to link again.",
   });
   return true;
 }
@@ -2660,18 +2753,21 @@ unpairBtn.addEventListener("click", async () => {
 async function startQrScanner() {
   stopQrScanner();
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-    manualCodeDetails.hidden = false;
+    showUnpairedControls({ pageId: pendingPostPairPageId || null, openManualOnDesktop: true });
     manualCodeDetails.open = true;
     showCard({
       eyebrow: "Camera unavailable",
       dotState: "warn",
       heading: "Camera isn't available here.",
-      body: "Use a browser with camera access on your phone, or enter the pairing code manually below.",
+      body: isMobileOrTabletDevice()
+        ? "Use a browser with camera access on your phone, or enter the pairing code manually below."
+        : "Open Syke on this computer, or paste a pairing link or `sp2_…` code below.",
     });
     return;
   }
 
   qrCtaBox.hidden = true;
+  desktopCtaBox.hidden = true;
   iosGuideBox.hidden = true;
   handoffBox.hidden = true;
   qrScanBox.hidden = false;
@@ -2758,8 +2854,7 @@ async function startQrScanner() {
     }, 110);
   } catch (err) {
     stopQrScanner();
-    qrCtaBox.hidden = false;
-    manualCodeDetails.hidden = false;
+    showUnpairedControls({ pageId: pendingPostPairPageId || null, openManualOnDesktop: true });
     showCard({
       eyebrow: "Camera access needed",
       dotState: "warn",
@@ -2770,22 +2865,46 @@ async function startQrScanner() {
   }
 }
 
+function scrubPairingFromUrl() {
+  const current = parseHashParams(window.location.hash, window.location.search);
+  const searchParams = new URLSearchParams(window.location.search || "");
+  const hasSearchPair = Boolean(searchParams.get("p") || searchParams.get("pair"));
+  const hasHashPair = Boolean(current.pair);
+  if (!hasSearchPair && !hasHashPair) return;
+  const targetPageId = pendingPostPairPageId || current.page || "";
+  const nextUrl = targetPageId
+    ? `${window.location.pathname}#page=${encodeURIComponent(targetPageId)}`
+    : `${window.location.pathname}`;
+  replaceHashSilently(nextUrl);
+}
+
 async function executePairing(rawInvite) {
   stopQrScanner();
+  const currentParsed = parseHashParams(window.location.hash, window.location.search);
+  if (!pendingPostPairPageId && currentParsed.page) {
+    pendingPostPairPageId = currentParsed.page;
+  }
   const code = extractInviteCodeFromInput(rawInvite);
   if (!code) {
-    qrCtaBox.hidden = false;
-    manualCodeDetails.hidden = false;
+    const isMobile = isMobileOrTabletDevice();
+    showUnpairedControls({ pageId: pendingPostPairPageId || null, openManualOnDesktop: true });
     manualCodeDetails.open = true;
     showCard({
       eyebrow: "Pairing",
       dotState: "err",
       heading: "Invalid pairing code",
-      body: "Scan the pairing QR code from your machine (`syke peers pair --browser`).",
-      error: "Please scan a valid Syke pairing QR code.",
+      body: isMobile
+        ? "Scan the pairing QR code from your machine (`syke peers pair --browser`)."
+        : "Paste a pairing link or `sp2_…` code from a computer running Syke (`syke peers pair --browser`).",
+      error: isMobile
+        ? "Please scan a valid Syke pairing QR code."
+        : "Please paste a valid Syke pairing link or sp2_… code.",
     });
     return;
   }
+
+  // Scrub `#pair=...` / `?p=...` from the URL bar right when pairing starts so refresh never replays the nonce.
+  scrubPairingFromUrl();
 
   setAppMode("pair");
   hideAllCardSubBoxes();
@@ -2809,17 +2928,26 @@ async function executePairing(rawInvite) {
       });
     });
     sasBox.hidden = true;
-    replaceHashSilently(`${window.location.pathname}#/pages`);
-    await activatePairedViewer(paired);
+    pairCodeInput.value = "";
+    const targetPageId = pendingPostPairPageId || null;
+    pendingPostPairPageId = null;
+    replaceHashSilently(
+      targetPageId
+        ? `${window.location.pathname}#page=${encodeURIComponent(targetPageId)}`
+        : `${window.location.pathname}#/pages`
+    );
+    await activatePairedViewer(paired, { requestedPageId: targetPageId });
   } catch (err) {
     hideAllCardSubBoxes();
-    qrCtaBox.hidden = false;
-    manualCodeDetails.hidden = false;
+    const isMobile = isMobileOrTabletDevice();
+    showUnpairedControls({ pageId: pendingPostPairPageId || null, openManualOnDesktop: true });
     showCard({
       eyebrow: "Pairing did not complete",
       dotState: "err",
       heading: "Could not link this device",
-      body: "Open a fresh 5-minute QR code on your machine (`syke peers pair --browser`), then scan again.",
+      body: isMobile
+        ? "Open a fresh 5-minute QR code on your machine (`syke peers pair --browser`), then scan again."
+        : "Create a fresh 5-minute pairing code on a computer running Syke (`syke peers pair --browser`), then paste it below.",
       error: err.message || String(err),
     });
   }
@@ -2829,8 +2957,19 @@ startQrScanBtn.addEventListener("click", startQrScanner);
 openHandoffScanBtn.addEventListener("click", startQrScanner);
 stopQrScanBtn.addEventListener("click", () => {
   stopQrScanner();
-  qrCtaBox.hidden = false;
+  showUnpairedControls({ pageId: pendingPostPairPageId || null, openManualOnDesktop: true });
+});
+desktopLinkBrowserBtn.addEventListener("click", () => {
   manualCodeDetails.hidden = false;
+  manualCodeDetails.open = true;
+  manualCodeGuide.hidden = false;
+  pairCodeInput.focus();
+  if (typeof pairCodeInput.select === "function") {
+    pairCodeInput.select();
+  }
+});
+desktopCopyPageLinkBtn.addEventListener("click", () => {
+  copyTextWithFeedback(window.location.href, desktopCopyPageLinkBtn, "Copy link", "Copied");
 });
 
 // Universal PWA install support for Android & Desktop Chromium browsers
@@ -3072,9 +3211,12 @@ async function boot() {
   } catch {}
   if (mySession !== sessionGen) return;
 
-  // Mode 3: Direct QR Scan Link (`?p=sp2_...` or `#pair=sp2_...`)
+  // Mode 3: Direct QR Scan / Pairing Link (`?p=sp2_...` or `#pair=sp2_...`)
   if (parsed.pair) {
     pendingPairCode = extractInviteCodeFromInput(parsed.pair);
+    if (parsed.page) {
+      pendingPostPairPageId = parsed.page;
+    }
     if (isIPadOrIOS && !isStandalone) {
       // 1-scan handoff: keep `?p=...` in URL so iOS "Add to Home Screen" saves it and auto-pairs on open!
       setAppMode("pair");
@@ -3094,34 +3236,53 @@ async function boot() {
       });
       return;
     }
-    // Standalone Home Screen app (or desktop): scrub `?p=...` from URL and connect immediately!
-    if (window.location.search) {
-      replaceHashSilently(`${window.location.pathname}#/pages`);
-    }
+    // Standalone Home Screen app or desktop: scrub `?p=...` / `#pair=...` and connect immediately.
+    scrubPairingFromUrl();
     await executePairing(pendingPairCode);
     return;
   }
 
   // Mode 4: Unlinked `#page=<id>` Handoff
   if (parsed.page) {
+    pendingPostPairPageId = parsed.page;
     setAppMode("handoff");
     hideAllCardSubBoxes();
-    handoffBox.hidden = false;
-    manualCodeDetails.hidden = false;
     howPrivateDetails.hidden = false;
+    if (!isMobileOrTabletDevice()) {
+      showUnpairedControls({ pageId: parsed.page, openManualOnDesktop: true });
+      showCard({
+        eyebrow: "Private device link",
+        dotState: "live",
+        heading: "Open this page in Syke.",
+        body: "This link carries no unlock key in the URL — only your paired devices can unlock it. Open it directly in Syke on this computer, or link this browser below.",
+      });
+      return;
+    }
+    showUnpairedControls({ pageId: parsed.page });
     showCard({
       eyebrow: "Private device link",
       dotState: "live",
       heading: "Open this page in your paired Syke viewer.",
-      body: "This link carries no unlock key in the URL — only your paired devices can unlock it. Scan your machine's QR code to link this phone or browser, or open the link in your installed Syke app.",
+      body: "This link carries no unlock key in the URL — only your paired devices can unlock it. Scan your machine's QR code to link this phone or tablet, or open the link in your installed Syke app.",
     });
     return;
   }
 
-  // Mode 5: Unpaired Home — iOS Safari gets 2-step Home Screen guide; Android, PWA & desktop get instant QR scan!
+  // Mode 5: Unpaired Home — Desktop leads with local Syke handoff + inline browser linking;
+  // iOS Safari gets 2-step Home Screen guide; Android & installed mobile PWAs get instant QR scan.
   setAppMode("home");
   hideAllCardSubBoxes();
   howPrivateDetails.hidden = false;
+  if (!isMobileOrTabletDevice()) {
+    showUnpairedControls({ pageId: null, openManualOnDesktop: true });
+    showCard({
+      eyebrow: "Private Reader",
+      dotState: "live",
+      heading: "Your pages, unlocked on your device.",
+      body: "Open Syke locally on this computer, or link this browser to read your encrypted pages from anywhere.",
+    });
+    return;
+  }
   if (isIPadOrIOS && !isStandalone) {
     pendingPairCode = null;
     iosGuideBox.hidden = false;
@@ -3140,8 +3301,7 @@ async function boot() {
     return;
   }
 
-  qrCtaBox.hidden = false;
-  manualCodeDetails.hidden = false;
+  showUnpairedControls({ pageId: null });
   showCard({
     eyebrow: "Private Reader",
     dotState: "live",
