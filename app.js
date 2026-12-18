@@ -6,9 +6,12 @@ import {
   BrowserRelaySocket,
   canonicalMessageType,
   cardKey,
+  createEmptyThread,
   extractInviteCodeFromInput,
+  extractPageRefsFromText,
+  generateThreadId,
   idbClearAll,
-  loadAskThread,
+  loadAskThreads,
   loadCachedCards,
   loadLastPageId,
   loadPairedDevice,
@@ -17,14 +20,16 @@ import {
   loadSeenIds,
   mergeSavedPages,
   requestPersistentStorage,
-  saveAskThread,
+  saveAskThreads,
   saveCachedCards,
   saveLastPageId,
   savePeerRoster,
   saveRevokedPubkeys,
   saveSeenIds,
   sendPeerPing,
+  sendTaskCancel,
   startBrowserPairing,
+  threadKeyForPeer,
   unwrapGiftWrapEvent,
   verifyEnvelopeCert,
   verifyOwnerRevocationCert,
@@ -36,6 +41,8 @@ const BLOB_VERSION = 0x01;
 const BLOB_AAD = new TextEncoder().encode("syke-blob-v1");
 const HEX64_RE = /^[0-9a-f]{64}$/i;
 const THEME_KEY = "syke_viewer_theme";
+const MAX_PARTIAL_TEXT_CHARS = 8000;
+const MAX_PAGE_CARDS_PER_MSG = 6;
 
 // --- DOM References ---
 const themeColorMeta = document.getElementById("themeColorMeta");
@@ -70,6 +77,7 @@ const iosStep2Text = document.getElementById("iosStep2Text");
 const pairInSafariAnywayBtn = document.getElementById("pairInSafariAnywayBtn");
 const qrCtaBox = document.getElementById("qrCtaBox");
 const startQrScanBtn = document.getElementById("startQrScanBtn");
+const installPwaBtn = document.getElementById("installPwaBtn");
 const qrScanBox = document.getElementById("qrScanBox");
 const qrVideo = document.getElementById("qrVideo");
 const qrCanvas = document.getElementById("qrCanvas");
@@ -96,9 +104,11 @@ const pairedFootMeta = document.getElementById("pairedFootMeta");
 const unpairBtn = document.getElementById("unpairBtn");
 
 const askDrawer = document.getElementById("askDrawer");
+const newThreadBtn = document.getElementById("newThreadBtn");
 const pingPeersBtn = document.getElementById("pingPeersBtn");
 const clearAskBtn = document.getElementById("clearAskBtn");
 const closeAskBtn = document.getElementById("closeAskBtn");
+const peerPicker = document.getElementById("peerPicker");
 const peerPills = document.getElementById("peerPills");
 const peerHint = document.getElementById("peerHint");
 const contextChipRow = document.getElementById("contextChipRow");
@@ -150,9 +160,17 @@ let peerLiveRttMs = new Map(); // pubkey -> { rttMs, atMs }
 let activePingBatch = new Map(); // pingId -> { sentAtMs, targetPk }
 let selectedPeerKey = "auto"; // "auto" | pubkey
 
-let askMessages = [];
+let askThreadsState = {
+  version: 2,
+  activeKey: "auto",
+  threads: {
+    auto: createEmptyThread(null),
+  },
+};
 let attachPageContext = false;
 let activeAskTimers = new Map(); // reqId -> timeoutId
+let elapsedTickerId = null;
+let deferredInstallPrompt = null;
 let pendingPairCode = null;
 let currentBuildSha = "";
 let qrStream = null;
@@ -180,7 +198,7 @@ function setMobileView(view) {
   }
 }
 
-// Keep iOS PWA viewport height & keyboard docking crisp without layout jumps
+// Keep mobile PWA viewport height & keyboard docking crisp without layout jumps
 function syncMobileViewportHeight() {
   if (!isMobileViewport()) {
     document.documentElement.style.removeProperty("--app-h");
@@ -210,7 +228,12 @@ function applyTheme(theme) {
   const clean = theme === "light" ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", clean);
   if (themeColorMeta) {
-    themeColorMeta.setAttribute("content", clean === "light" ? "#FBF8EF" : "#050A14");
+    const bgPrimary = getComputedStyle(document.documentElement)
+      .getPropertyValue("--bg-primary")
+      .trim();
+    if (bgPrimary) {
+      themeColorMeta.setAttribute("content", bgPrimary);
+    }
   }
   if (themeToggleBtn) {
     themeToggleBtn.textContent = clean === "light" ? "☾" : "☀";
@@ -295,14 +318,23 @@ function formatClock(unixSec) {
 
 function normalizeRelayUrl(rParam) {
   if (!rParam) return "https://relay.mysyke.com";
-  if (/^https?:\/\//i.test(rParam)) {
-    const u = new URL(rParam);
-    if (u.protocol === "http:" && !["127.0.0.1", "localhost"].includes(u.hostname)) {
+  const pageIsLoopback = ["127.0.0.1", "localhost"].includes(window.location.hostname);
+  const raw = /^https?:\/\//i.test(rParam) ? rParam : `https://${rParam}`;
+  const u = new URL(raw);
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    throw new Error("Unsupported relay protocol");
+  }
+  const hostLc = u.hostname.toLowerCase();
+  const isHttpLoopbackHost = ["127.0.0.1", "localhost"].includes(hostLc);
+  const isAnyLoopbackHost = isHttpLoopbackHost || hostLc === "[::1]" || hostLc === "::1";
+  if (u.protocol === "http:") {
+    if (!isHttpLoopbackHost || !pageIsLoopback) {
       throw new Error("Refusing insecure http:// relay for non-localhost host");
     }
-    return rParam.replace(/\/+$/, "");
+  } else if (isAnyLoopbackHost && !pageIsLoopback) {
+    throw new Error("Refusing loopback relay URL from non-localhost viewer origin");
   }
-  return `https://${rParam.replace(/\/+$/, "")}`;
+  return raw.replace(/\/+$/, "");
 }
 
 function hostFromUrl(urlStr) {
@@ -628,6 +660,10 @@ function teardownSession() {
   }
   for (const t of activeAskTimers.values()) clearTimeout(t);
   activeAskTimers.clear();
+  if (elapsedTickerId) {
+    clearInterval(elapsedTickerId);
+    elapsedTickerId = null;
+  }
   activePingBatch.clear();
   peerLiveRttMs.clear();
   pairedDevice = null;
@@ -744,8 +780,8 @@ function toggleAskDrawer(forceOpen = null) {
     setMobileView("ask");
     renderPeerPicker();
     renderAskContextChip();
-    renderAskThread();
-    probeAllMacPeers();
+    renderAskThread({ forceScrollBottom: true });
+    probeAllPeers();
     if (!isMobileViewport()) askInput.focus();
   }
 }
@@ -842,9 +878,32 @@ async function openSavedPageCard(card, { updateHash = true, closeDrawer = true }
       eyebrow: "Could not open page",
       dotState: "err",
       heading: card.title || "Page unavailable",
-      body: "Try syncing your pages or re-saving the file from your Mac.",
+      body: "Try syncing your pages or re-saving the file from your paired machine.",
       error: err.message || String(err),
     });
+  }
+}
+
+function openPageByIdFromChat(pageId) {
+  const cleanId = String(pageId || "").trim().toLowerCase();
+  if (!cleanId) return;
+  const match = findCardByPageId(cleanId);
+  if (match) {
+    openSavedPageCard(match, { updateHash: true, closeDrawer: true });
+    return;
+  }
+  pendingDeepLinkPageId = cleanId;
+  replaceHashSilently(`#page=${encodeURIComponent(cleanId)}`);
+  closeAllOverlays();
+  hideAllCardSubBoxes();
+  showCard({
+    eyebrow: "Syncing page",
+    dotState: "warn",
+    heading: "Fetching your saved page…",
+    body: "Checking your encrypted drop-box for this saved page.",
+  });
+  if (reconnectPairedFn) {
+    reconnectPairedFn({ forceReconnect: false });
   }
 }
 
@@ -870,7 +929,7 @@ function renderPagesList() {
       empty,
       activeCards.length
         ? "No pages match that filter."
-        : "No saved pages yet. Run `syke page save ./index.html` on any linked Mac and it will appear here automatically."
+        : "No saved pages yet. Run `syke page save ./index.html` on any paired machine and it will appear here automatically."
     );
     pagesList.appendChild(empty);
     return;
@@ -890,7 +949,7 @@ function renderPagesList() {
 
     const subEl = document.createElement("span");
     subEl.className = "page-row-sub";
-    const machine = String(card.source_machine || "Mac");
+    const machine = String(card.source_machine || "Machine");
     const age = formatAge(card._ts);
     const statusText = card.cached === false ? `on ${machine}` : "sleep-safe";
     subEl.textContent = [machine, age, statusText].filter(Boolean).join(" · ");
@@ -927,10 +986,10 @@ pageUpdatePill.addEventListener("click", () => {
 
 function isBrowserOs(osName) {
   const os = String(osName || "").toLowerCase();
-  return ["browser", "ipad", "iphone", "ios", "macintel"].some((m) => os.includes(m));
+  return ["browser", "ipad", "iphone", "ios", "android", "macintel"].some((m) => os.includes(m));
 }
 
-function getAskableMacPeers() {
+function getAskablePeers() {
   const list = [];
   const devices = (peerRoster && peerRoster.devices) || {};
   for (const [pk, info] of Object.entries(devices)) {
@@ -944,7 +1003,7 @@ function getAskableMacPeers() {
     list.push({
       pubkey: lc,
       name: String(info.name || lc.slice(0, 12)),
-      os: String(info.os || "Mac"),
+      os: String(info.os || "unknown"),
       last_seen_at: Number(info.last_seen_at || 0),
       active_projects: Array.isArray(info.active_projects) ? info.active_projects : [],
     });
@@ -956,7 +1015,7 @@ function getAskableMacPeers() {
       list.push({
         pubkey: hpk,
         name: pairedDevice.hostName || hpk.slice(0, 12),
-        os: "Mac",
+        os: "unknown",
         last_seen_at: 0,
         active_projects: [],
       });
@@ -972,12 +1031,20 @@ function isPeerAwake(pubkey) {
   return Date.now() - rec.atMs < 90_000;
 }
 
-function pickAutoTargetPeer() {
-  const peers = getAskableMacPeers();
+function pickAutoTargetPeer(thread = null) {
+  const peers = getAskablePeers();
   if (!peers.length) return null;
   const awake = peers.filter((p) => isPeerAwake(p.pubkey));
 
-  // Prefer the creator Mac of the currently open page if it is awake
+  // Keep Auto sticky to a thread's initial answering machine unless it is asleep while another is awake
+  if (thread && thread.stickyPeerPubkey) {
+    const stickyPeer = peers.find((p) => p.pubkey === thread.stickyPeerPubkey);
+    if (stickyPeer && (isPeerAwake(stickyPeer.pubkey) || awake.length === 0)) {
+      return stickyPeer;
+    }
+  }
+
+  // Prefer the creator machine of the currently open page if it is awake
   const pageAuthor = String((activeCard && activeCard.source_machine) || "").toLowerCase();
   if (pageAuthor) {
     const authorAwake = awake.find(
@@ -986,7 +1053,7 @@ function pickAutoTargetPeer() {
     if (authorAwake) return authorAwake;
   }
 
-  // Next, pick fastest awake Mac
+  // Next, pick fastest awake machine
   if (awake.length) {
     awake.sort(
       (a, b) =>
@@ -996,7 +1063,7 @@ function pickAutoTargetPeer() {
     return awake[0];
   }
 
-  // Fallback when all Macs appear asleep: creator Mac or most recently seen Mac
+  // Fallback when all machines appear asleep: creator machine or most recently seen machine
   if (pageAuthor) {
     const authorMatch = peers.find(
       (p) => p.name.toLowerCase() === pageAuthor || pageAuthor.includes(p.name.toLowerCase())
@@ -1008,7 +1075,7 @@ function pickAutoTargetPeer() {
 }
 
 function updateLiveDotIndicator() {
-  const peers = getAskableMacPeers();
+  const peers = getAskablePeers();
   const anyAwake = peers.some((p) => isPeerAwake(p.pubkey));
   const cls = anyAwake ? "dot dot-live" : "dot";
   askLiveDot.className = cls;
@@ -1017,84 +1084,218 @@ function updateLiveDotIndicator() {
 
 function updatePairedFootMeta() {
   if (!pairedDevice) return;
-  const macCount = getAskableMacPeers().length;
-  const label = macCount === 1 ? "1 Mac linked" : `${macCount} Macs linked`;
+  const machineCount = getAskablePeers().length;
+  const label = machineCount === 1 ? "1 machine paired" : `${machineCount} machines paired`;
   pairedFootMeta.textContent = `${pairedDevice.deviceName || "Browser"} · ${label}`;
 }
 
+function getActiveThreadKey() {
+  return threadKeyForPeer(selectedPeerKey);
+}
+
+function getOrCreateThread(threadKey) {
+  const key = threadKeyForPeer(threadKey);
+  if (!askThreadsState.threads || typeof askThreadsState.threads !== "object") {
+    askThreadsState.threads = {};
+  }
+  if (!askThreadsState.threads[key]) {
+    askThreadsState.threads[key] = createEmptyThread(key.startsWith("peer:") ? key.slice(5) : null);
+  }
+  return askThreadsState.threads[key];
+}
+
+function getActiveThread() {
+  return getOrCreateThread(getActiveThreadKey());
+}
+
+function findAskMessageByReqId(reqId) {
+  if (!reqId) return null;
+  const threads = (askThreadsState && askThreadsState.threads) || {};
+  for (const [threadKey, thread] of Object.entries(threads)) {
+    if (!thread || !Array.isArray(thread.messages)) continue;
+    const idx = thread.messages.findIndex((m) => m && m.id === reqId && m.role === "syke");
+    if (idx >= 0) {
+      return { threadKey, thread, entry: thread.messages[idx], index: idx };
+    }
+  }
+  return null;
+}
+
+function findThreadKeyByContextId(contextId) {
+  const needle = String(contextId || "").trim();
+  if (!needle) return null;
+  const threads = (askThreadsState && askThreadsState.threads) || {};
+  for (const [threadKey, thread] of Object.entries(threads)) {
+    if (!thread || typeof thread !== "object") continue;
+    if (thread.threadId === needle) return threadKey;
+    if (Array.isArray(thread.messages) && thread.messages.some((m) => m && m.threadId === needle)) {
+      return threadKey;
+    }
+  }
+  return null;
+}
+
+function hasWorkingTurnInThread(thread) {
+  if (!thread || !Array.isArray(thread.messages)) return null;
+  return (
+    thread.messages.find(
+      (m) => m && m.role === "syke" && m.threadId === thread.threadId && m.status === "working"
+    ) || null
+  );
+}
+
+function threadHasAnyWorkingTurn(threadKey) {
+  const thread = askThreadsState.threads && askThreadsState.threads[threadKeyForPeer(threadKey)];
+  if (!thread || !Array.isArray(thread.messages)) return false;
+  return thread.messages.some((m) => m && m.role === "syke" && m.status === "working");
+}
+
+function anyThreadHasWorkingTurn() {
+  const threads = (askThreadsState && askThreadsState.threads) || {};
+  for (const thr of Object.values(threads)) {
+    if (thr && Array.isArray(thr.messages) && thr.messages.some((m) => m && m.role === "syke" && m.status === "working")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatElapsedSeconds(startedAtMs) {
+  const secs = Math.max(0, Math.floor((Date.now() - Number(startedAtMs || Date.now())) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m ${String(rem).padStart(2, "0")}s`;
+}
+
+function updateElapsedLabels() {
+  const els = askThread.querySelectorAll("[data-elapsed-started-ms]");
+  for (const el of els) {
+    const started = Number(el.dataset.elapsedStartedMs || 0);
+    if (started) {
+      el.textContent = formatElapsedSeconds(started);
+    }
+  }
+}
+
+function syncElapsedTicker() {
+  const active = anyThreadHasWorkingTurn();
+  if (active && !elapsedTickerId) {
+    elapsedTickerId = setInterval(updateElapsedLabels, 1000);
+  } else if (!active && elapsedTickerId) {
+    clearInterval(elapsedTickerId);
+    elapsedTickerId = null;
+  }
+}
+
+function selectAskTarget(nextKey) {
+  selectedPeerKey = nextKey || "auto";
+  askThreadsState.activeKey = getActiveThreadKey();
+  saveAskThreads(askThreadsState).catch(() => {});
+  renderPeerPicker();
+  renderAskThread({ forceScrollBottom: true });
+}
+
 function renderPeerPicker() {
-  const peers = getAskableMacPeers();
+  const peers = getAskablePeers();
   updateLiveDotIndicator();
   updatePairedFootMeta();
   peerPills.textContent = "";
 
   if (selectedPeerKey !== "auto" && !peers.some((p) => p.pubkey === selectedPeerKey)) {
     selectedPeerKey = "auto";
+    askThreadsState.activeKey = "auto";
   }
 
-  // Auto pill
-  const autoBtn = document.createElement("button");
-  autoBtn.className = selectedPeerKey === "auto" ? "peer-pill selected" : "peer-pill";
-  autoBtn.textContent = "Auto";
-  autoBtn.addEventListener("click", () => {
-    selectedPeerKey = "auto";
-    renderPeerPicker();
-  });
-  peerPills.appendChild(autoBtn);
+  // Hide multi-machine switcher completely when 0 or 1 machine is paired (zero clutter!)
+  const showSwitcher = peers.length > 1;
+  peerPills.hidden = !showSwitcher;
+  peerPills.setAttribute("aria-hidden", String(!showSwitcher));
+  if (pingPeersBtn) {
+    pingPeersBtn.title = showSwitcher
+      ? "Check which paired machines are awake"
+      : "Check if your paired machine is awake";
+  }
 
-  const pageAuthor = String((activeCard && activeCard.source_machine) || "").toLowerCase();
-  for (const peer of peers) {
-    const btn = document.createElement("button");
-    btn.className = selectedPeerKey === peer.pubkey ? "peer-pill selected" : "peer-pill";
-    const dot = document.createElement("span");
-    const live = isPeerAwake(peer.pubkey);
-    dot.className = live ? "dot dot-live" : "dot";
-
-    const nameSpan = document.createElement("span");
-    nameSpan.textContent = peer.name;
-
-    const metaSpan = document.createElement("span");
-    metaSpan.className = "peer-pill-meta";
-    const isAuthor = pageAuthor && (peer.name.toLowerCase() === pageAuthor || pageAuthor.includes(peer.name.toLowerCase()));
-    if (live) {
-      const rtt = peerLiveRttMs.get(peer.pubkey)?.rttMs;
-      metaSpan.textContent = isAuthor ? `${rtt}ms · author` : `${rtt}ms`;
-    } else if (peer.last_seen_at) {
-      metaSpan.textContent = formatAge(peer.last_seen_at);
-    } else {
-      metaSpan.textContent = "asleep";
+  if (showSwitcher) {
+    // Auto pill
+    const autoBtn = document.createElement("button");
+    autoBtn.type = "button";
+    autoBtn.className = selectedPeerKey === "auto" ? "peer-pill selected" : "peer-pill";
+    if (threadHasAnyWorkingTurn("auto")) {
+      const pDot = document.createElement("span");
+      pDot.className = "pulse-dot";
+      autoBtn.appendChild(pDot);
     }
+    const autoLabel = document.createElement("span");
+    autoLabel.textContent = "Auto";
+    autoBtn.appendChild(autoLabel);
+    autoBtn.addEventListener("click", () => selectAskTarget("auto"));
+    peerPills.appendChild(autoBtn);
 
-    btn.appendChild(dot);
-    btn.appendChild(nameSpan);
-    btn.appendChild(metaSpan);
-    btn.addEventListener("click", () => {
-      selectedPeerKey = peer.pubkey;
-      renderPeerPicker();
-    });
-    peerPills.appendChild(btn);
+    const pageAuthor = String((activeCard && activeCard.source_machine) || "").toLowerCase();
+    for (const peer of peers) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = selectedPeerKey === peer.pubkey ? "peer-pill selected" : "peer-pill";
+      const dot = document.createElement("span");
+      const live = isPeerAwake(peer.pubkey);
+      const working = threadHasAnyWorkingTurn(threadKeyForPeer(peer.pubkey));
+      dot.className = working ? "pulse-dot" : live ? "dot dot-live" : "dot";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = peer.name;
+
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "peer-pill-meta";
+      const isAuthor =
+        pageAuthor &&
+        (peer.name.toLowerCase() === pageAuthor || pageAuthor.includes(peer.name.toLowerCase()));
+      if (live) {
+        const rtt = peerLiveRttMs.get(peer.pubkey)?.rttMs;
+        metaSpan.textContent = isAuthor ? `${rtt}ms · author` : `${rtt}ms`;
+      } else if (peer.last_seen_at) {
+        metaSpan.textContent = formatAge(peer.last_seen_at);
+      } else {
+        metaSpan.textContent = "asleep";
+      }
+
+      btn.appendChild(dot);
+      btn.appendChild(nameSpan);
+      btn.appendChild(metaSpan);
+      btn.addEventListener("click", () => selectAskTarget(peer.pubkey));
+      peerPills.appendChild(btn);
+    }
   }
 
   // Calm status hint underneath pills
+  const activeThread = getActiveThread();
   const target =
     selectedPeerKey === "auto"
-      ? pickAutoTargetPeer()
+      ? pickAutoTargetPeer(activeThread)
       : peers.find((p) => p.pubkey === selectedPeerKey) || null;
   if (!target) {
-    peerHint.textContent = "No linked Macs found yet. Pair a Mac to ask Syke remotely.";
+    peerHint.textContent = "No paired machines found yet. Pair a machine to ask Syke remotely.";
   } else if (isPeerAwake(target.pubkey)) {
-    const projs = target.active_projects && target.active_projects.length
-      ? ` · Knows: ${target.active_projects.slice(0, 4).join(", ")}`
-      : "";
-    peerHint.textContent = `Sending to ${target.name} (awake)${projs}`;
+    const projs =
+      target.active_projects && target.active_projects.length
+        ? ` · Knows: ${target.active_projects.slice(0, 4).join(", ")}`
+        : "";
+    const stickyNote =
+      selectedPeerKey === "auto" &&
+      showSwitcher &&
+      activeThread.stickyPeerPubkey === target.pubkey
+        ? `Thread on ${target.name} (awake)`
+        : `Sending to ${target.name} (awake)`;
+    peerHint.textContent = `${stickyNote}${projs}`;
   } else {
     peerHint.textContent = `${target.name} appears asleep right now. You can still ask — it will answer when it wakes.`;
   }
 }
 
-async function probeAllMacPeers() {
+async function probeAllPeers() {
   if (!activeSocket || !pairedDevice) return;
-  const peers = getAskableMacPeers();
+  const peers = getAskablePeers();
   if (!peers.length) return;
   try {
     await activeSocket.ensureConnected();
@@ -1116,17 +1317,18 @@ async function probeAllMacPeers() {
 }
 
 pingPeersBtn.addEventListener("click", async () => {
-  peerHint.textContent = "Pinging your Macs…";
+  const count = getAskablePeers().length;
+  peerHint.textContent = count > 1 ? "Checking paired machines…" : "Checking paired machine…";
   if (reconnectPairedFn) {
     try {
       await reconnectPairedFn({ forceReconnect: true });
       return;
     } catch {}
   }
-  probeAllMacPeers();
+  probeAllPeers();
 });
 
-// --- Ask Syke Conversation Thread ---
+// --- Ask Syke Conversation Threads (Per-Machine, Queued Follow-Ups, Stop, Page Cards) ---
 
 function renderAskContextChip() {
   if (!activeCard) {
@@ -1147,23 +1349,113 @@ contextToggleBtn.addEventListener("click", () => {
   renderAskContextChip();
 });
 
-function renderAskThread() {
+function buildSavedPageCardsEl(text) {
+  const pageIds = extractPageRefsFromText(text).slice(0, MAX_PAGE_CARDS_PER_MSG);
+  if (!pageIds.length) return null;
+
+  const listEl = document.createElement("div");
+  listEl.className = "msg-page-cards";
+
+  for (const pid of pageIds) {
+    const matched = findCardByPageId(pid);
+    const shortId = pid.slice(0, 12);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "msg-page-card";
+    btn.setAttribute("data-page-id", shortId);
+
+    const main = document.createElement("div");
+    main.className = "msg-page-card-main";
+
+    const kicker = document.createElement("span");
+    kicker.className = "msg-page-card-kicker";
+    const dot = document.createElement("span");
+    dot.className = matched ? "dot dot-live" : "dot";
+    const kickerText = document.createElement("span");
+    kickerText.textContent = matched && matched.source_machine
+      ? `Saved page · ${matched.source_machine}`
+      : "Saved page";
+    kicker.appendChild(dot);
+    kicker.appendChild(kickerText);
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "msg-page-card-title";
+    titleEl.textContent =
+      matched && matched.title ? String(matched.title) : `Open saved page · ${shortId}`;
+
+    const subEl = document.createElement("span");
+    subEl.className = "msg-page-card-sub";
+    if (matched) {
+      const age = formatAge(matched._ts);
+      subEl.textContent = [age, `#page=${shortId}`].filter(Boolean).join(" · ");
+    } else {
+      subEl.textContent = `#page=${shortId} · Tap to open in viewer`;
+    }
+
+    main.appendChild(kicker);
+    main.appendChild(titleEl);
+    main.appendChild(subEl);
+
+    const arrow = document.createElement("span");
+    arrow.className = "msg-page-card-arrow";
+    arrow.textContent = "Open →";
+
+    btn.appendChild(main);
+    btn.appendChild(arrow);
+    btn.addEventListener("click", () => openPageByIdFromChat(pid));
+    listEl.appendChild(btn);
+  }
+
+  return listEl;
+}
+
+function renderAskThread({ forceScrollBottom = false } = {}) {
+  const threadKey = getActiveThreadKey();
+  const thread = getOrCreateThread(threadKey);
+  const messages = Array.isArray(thread.messages) ? thread.messages : [];
+  const activeWorking = hasWorkingTurnInThread(thread);
+
+  // Reflect queued composer state calmly while a turn is working on this thread
+  if (askSendBtn) {
+    askSendBtn.textContent = activeWorking ? "Queue" : "Send";
+    askSendBtn.title = activeWorking ? "Queue follow-up — sends next" : "Send message";
+  }
+  if (askInput) {
+    askInput.placeholder = activeWorking
+      ? "Type a follow-up (queues next)…"
+      : "Ask your awake Syke…";
+  }
+
+  const wasNearBottom =
+    forceScrollBottom ||
+    askThread.scrollHeight - askThread.scrollTop - askThread.clientHeight < 96;
+
   askThread.textContent = "";
-  if (!askMessages.length) {
+  if (!messages.length) {
     const empty = document.createElement("div");
     empty.className = "ask-empty";
     const strong = document.createElement("strong");
     strong.textContent = "Talk to your awake Syke.";
     const p = document.createElement("p");
     p.textContent =
-      "Questions are encrypted end-to-end and answered by your Mac's full-quality Syke — never degraded.";
+      "Questions are encrypted end-to-end and answered by your paired machine's full-quality Syke — never degraded.";
     empty.appendChild(strong);
     empty.appendChild(p);
     askThread.appendChild(empty);
     return;
   }
 
-  for (const item of askMessages) {
+  for (const item of messages) {
+    if (!item || typeof item !== "object") continue;
+
+    if (item.role === "divider") {
+      const divEl = document.createElement("div");
+      divEl.className = "msg-divider";
+      divEl.textContent = `New thread · ${formatClock(item.ts)}`;
+      askThread.appendChild(divEl);
+      continue;
+    }
+
     const wrap = document.createElement("div");
     wrap.className = "msg";
 
@@ -1172,6 +1464,50 @@ function renderAskThread() {
       bubble.className = "msg-user";
       bubble.textContent = item.text;
       wrap.appendChild(bubble);
+
+      if (item.queuedSend) {
+        const chip = document.createElement("div");
+        chip.className = "msg-queued-chip";
+        const qDot = document.createElement("span");
+        qDot.className = "dot dot-warn";
+        const qLabel = document.createElement("span");
+        qLabel.textContent = "Queued — sends next";
+        chip.appendChild(qDot);
+        chip.appendChild(qLabel);
+
+        if (!activeWorking) {
+          const sendNowBtn = document.createElement("button");
+          sendNowBtn.type = "button";
+          sendNowBtn.className = "msg-queued-action";
+          sendNowBtn.textContent = "Send now";
+          sendNowBtn.addEventListener("click", () => {
+            sendRemoteAsk({
+              overrideText: item.text,
+              overrideTargetPubkey: item.queuedTargetPubkey || null,
+              overrideThreadKey: threadKey,
+              existingUserMsgId: item.id,
+              overridePageContext: item.queuedPageContext || null,
+            });
+          });
+          chip.appendChild(sendNowBtn);
+        }
+
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "msg-queued-action";
+        rmBtn.setAttribute("aria-label", "Remove queued follow-up");
+        rmBtn.textContent = "×";
+        rmBtn.addEventListener("click", async () => {
+          const idx = thread.messages.findIndex((m) => m && m.id === item.id);
+          if (idx >= 0) {
+            thread.messages.splice(idx, 1);
+            await saveAskThreads(askThreadsState);
+            renderAskThread();
+          }
+        });
+        chip.appendChild(rmBtn);
+        wrap.appendChild(chip);
+      }
     } else {
       const card = document.createElement("div");
       card.className = "msg-syke";
@@ -1189,24 +1525,53 @@ function renderAskThread() {
             ? "dot dot-warn"
             : item.status === "working"
               ? "pulse-dot"
-              : "dot dot-live";
+              : item.status === "cancelled"
+                ? "dot"
+                : "dot dot-live";
       const authorLabel = document.createElement("span");
-      authorLabel.textContent = `Syke · ${item.machine || "Mac"} · ${formatClock(item.ts)}`;
+      authorLabel.textContent = `Syke · ${item.machine || "Machine"} · ${formatClock(item.ts)}`;
       author.appendChild(dot);
       author.appendChild(authorLabel);
       head.appendChild(author);
 
-      if (item.status === "done" && item.text) {
+      const actions = document.createElement("span");
+      actions.className = "msg-syke-actions";
+
+      if (item.status === "working") {
+        const elapsed = document.createElement("span");
+        elapsed.className = "msg-elapsed";
+        const startedMs = Number(item.startedAtMs || (item.ts ? item.ts * 1000 : Date.now()));
+        elapsed.dataset.elapsedStartedMs = String(startedMs);
+        elapsed.textContent = formatElapsedSeconds(startedMs);
+        actions.appendChild(elapsed);
+
+        const stopBtn = document.createElement("button");
+        stopBtn.type = "button";
+        stopBtn.className = "btn btn-stop";
+        stopBtn.textContent = "Stop";
+        stopBtn.addEventListener("click", () => cancelRemoteAsk(item.id));
+        actions.appendChild(stopBtn);
+      } else if (item.status === "queued") {
+        const stopBtn = document.createElement("button");
+        stopBtn.type = "button";
+        stopBtn.className = "btn btn-stop";
+        stopBtn.textContent = "Cancel";
+        stopBtn.addEventListener("click", () => cancelRemoteAsk(item.id));
+        actions.appendChild(stopBtn);
+      } else if (item.status === "done" && item.text) {
         const copyBtn = document.createElement("button");
-        copyBtn.className = "btn btn-ghost";
-        copyBtn.style.cssText = "padding:2px 7px; font-size:10.5px;";
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-ghost btn-compact";
         copyBtn.textContent = "Copy";
         copyBtn.addEventListener("click", () =>
           copyTextWithFeedback(item.text, copyBtn, "Copy", "Copied")
         );
-        head.appendChild(copyBtn);
+        actions.appendChild(copyBtn);
       }
 
+      if (actions.childNodes.length) {
+        head.appendChild(actions);
+      }
       card.appendChild(head);
 
       if (item.status === "working" || item.status === "queued") {
@@ -1214,6 +1579,13 @@ function renderAskThread() {
         statusEl.className = "msg-status";
         statusEl.textContent = item.statusText || "Thinking…";
         card.appendChild(statusEl);
+
+        if (item.status === "working" && item.partialText) {
+          const partialEl = document.createElement("div");
+          partialEl.className = "msg-body msg-partial";
+          renderSafeMarkdown(partialEl, item.partialText);
+          card.appendChild(partialEl);
+        }
       } else {
         const body = document.createElement("div");
         body.className = "msg-body";
@@ -1221,39 +1593,130 @@ function renderAskThread() {
         card.appendChild(body);
       }
 
-      if ((item.status === "error" || item.status === "queued") && item.question) {
+      if (
+        (item.status === "error" || item.status === "queued" || item.status === "cancelled") &&
+        item.question
+      ) {
         const retryRow = document.createElement("div");
         retryRow.className = "msg-retry-row";
         const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
         retryBtn.className = "btn";
         retryBtn.textContent = "Retry";
         retryBtn.addEventListener("click", () => {
           sendRemoteAsk({
             overrideText: item.question,
             overrideTargetPubkey: item.targetPubkey || null,
+            overrideThreadKey: threadKey,
           });
         });
         retryRow.appendChild(retryBtn);
         card.appendChild(retryRow);
       }
       wrap.appendChild(card);
+
+      // Render tappable Syke page cards directly below replies referencing #page=<id>
+      if (item.status === "done" && item.text) {
+        const pageCardsEl = buildSavedPageCardsEl(item.text);
+        if (pageCardsEl) {
+          wrap.appendChild(pageCardsEl);
+        }
+      }
     }
     askThread.appendChild(wrap);
   }
-  askThread.scrollTop = askThread.scrollHeight;
+  if (wasNearBottom) {
+    askThread.scrollTop = askThread.scrollHeight;
+  }
+}
+
+async function startNewThread() {
+  const threadKey = getActiveThreadKey();
+  const thread = getOrCreateThread(threadKey);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const hasCurrentTurns = thread.messages.some(
+    (m) => m && m.role !== "divider" && m.threadId === thread.threadId
+  );
+  const nextThreadId = generateThreadId();
+  thread.threadId = nextThreadId;
+  if (threadKey === "auto") {
+    thread.stickyPeerPubkey = null;
+  }
+  thread.updatedAt = nowSec;
+  if (hasCurrentTurns) {
+    thread.messages.push({
+      id: `div-${nextThreadId}`,
+      role: "divider",
+      threadId: nextThreadId,
+      ts: nowSec,
+    });
+  }
+  await saveAskThreads(askThreadsState);
+  renderPeerPicker();
+  renderAskThread({ forceScrollBottom: true });
+  if (!isMobileViewport()) askInput.focus();
+}
+
+if (newThreadBtn) {
+  newThreadBtn.addEventListener("click", startNewThread);
 }
 
 clearAskBtn.addEventListener("click", async () => {
-  askMessages = [];
-  await saveAskThread(askMessages);
-  renderAskThread();
+  const threadKey = getActiveThreadKey();
+  const thread = getOrCreateThread(threadKey);
+  if (thread.messages.length && !window.confirm("Clear this thread?")) return;
+  const activeTurns = [];
+  for (const m of thread.messages) {
+    if (m && m.id && activeAskTimers.has(m.id)) {
+      clearTimeout(activeAskTimers.get(m.id));
+      activeAskTimers.delete(m.id);
+    }
+    if (
+      m &&
+      m.role === "syke" &&
+      (m.status === "working" || m.status === "queued") &&
+      m.id &&
+      m.targetPubkey
+    ) {
+      activeTurns.push(m);
+    }
+  }
+  if (activeTurns.length && activeSocket && pairedDevice) {
+    try {
+      await activeSocket.ensureConnected(2000);
+      for (const m of activeTurns) {
+        try {
+          sendTaskCancel(activeSocket, pairedDevice, m.targetPubkey, m.id, "user_cancelled");
+        } catch {}
+      }
+    } catch {}
+  }
+  askThreadsState.threads[threadKey] = createEmptyThread(
+    threadKey.startsWith("peer:") ? threadKey.slice(5) : null
+  );
+  await saveAskThreads(askThreadsState);
+  syncElapsedTicker();
+  renderPeerPicker();
+  renderAskThread({ forceScrollBottom: true });
 });
 
-function buildConversationHistory(maxTurns = 10, maxTurnChars = 900, maxTotalChars = 5500) {
+function buildConversationHistory(
+  thread = getActiveThread(),
+  { excludeMessageId = null, maxTurns = 10, maxTurnChars = 900, maxTotalChars = 5500 } = {}
+) {
+  const messages = (thread && Array.isArray(thread.messages) ? thread.messages : []).filter(
+    (m) => m && m.threadId === thread.threadId
+  );
+  const cancelledReqIds = new Set(
+    messages.filter((m) => m.role === "syke" && m.status === "cancelled").map((m) => m.id)
+  );
   const turns = [];
-  for (const m of askMessages) {
-    if (!m || !m.text) continue;
+  for (const m of messages) {
+    if (excludeMessageId && m.id === excludeMessageId) break;
+    if (!m.text || m.role === "divider") continue;
     if (m.role === "user") {
+      if (m.queuedSend) continue;
+      if (m.reqId && cancelledReqIds.has(m.reqId)) continue;
       turns.push({ role: "user", text: String(m.text).trim() });
     } else if (m.role === "syke" && m.status === "done") {
       turns.push({
@@ -1282,77 +1745,209 @@ function buildConversationHistory(maxTurns = 10, maxTurnChars = 900, maxTotalCha
   return bounded;
 }
 
-function scheduleWorkingDeadline(reqId, machineName) {
+function scheduleWorkingDeadline(reqId, machineName, threadKey) {
   if (activeAskTimers.has(reqId)) {
     clearTimeout(activeAskTimers.get(reqId));
     activeAskTimers.delete(reqId);
   }
   const timer = setTimeout(async () => {
     activeAskTimers.delete(reqId);
-    const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
-    if (entry && entry.status === "working") {
-      entry.status = "error";
-      entry.text = `No reply from ${machineName} after 3 minutes — it may have slept or restarted.`;
-      await saveAskThread(askMessages);
-      renderAskThread();
+    const found = findAskMessageByReqId(reqId);
+    if (found && found.entry.status === "working") {
+      found.entry.status = "error";
+      found.entry.text = `No progress from ${machineName} after 3 minutes — it may have slept or restarted.`;
+      found.entry.partialText = "";
+      await saveAskThreads(askThreadsState);
+      syncElapsedTicker();
+      renderPeerPicker();
+      if (getActiveThreadKey() === found.threadKey) renderAskThread();
+      await dispatchNextQueuedFollowup(found.threadKey || threadKey);
     }
   }, WORKING_TIMEOUT_MS);
   activeAskTimers.set(reqId, timer);
 }
 
-async function sendRemoteAsk({ overrideText = null, overrideTargetPubkey = null } = {}) {
+async function dispatchNextQueuedFollowup(threadKey) {
+  const key = threadKeyForPeer(threadKey);
+  const thread = askThreadsState.threads && askThreadsState.threads[key];
+  if (!thread || hasWorkingTurnInThread(thread)) return;
+  const nextQueued = thread.messages.find(
+    (m) => m && m.role === "user" && m.queuedSend && m.threadId === thread.threadId
+  );
+  if (!nextQueued) return;
+  await sendRemoteAsk({
+    overrideText: nextQueued.text,
+    overrideTargetPubkey: nextQueued.queuedTargetPubkey || null,
+    overrideThreadKey: key,
+    existingUserMsgId: nextQueued.id,
+    overridePageContext: nextQueued.queuedPageContext || null,
+  });
+}
+
+async function cancelRemoteAsk(reqId) {
+  const found = findAskMessageByReqId(reqId);
+  if (!found) return;
+  const { threadKey, entry } = found;
+  if (entry.status !== "working" && entry.status !== "queued") return;
+
+  if (activeAskTimers.has(reqId)) {
+    clearTimeout(activeAskTimers.get(reqId));
+    activeAskTimers.delete(reqId);
+  }
+
+  const targetPk = entry.targetPubkey;
+  const partial = String(entry.partialText || "").trim();
+  entry.status = "cancelled";
+  entry.statusText = "Stopped";
+  entry.partialText = "";
+  entry.text = partial ? `${partial}\n\nStopped before completion.` : "Stopped.";
+  entry.ts = Math.floor(Date.now() / 1000);
+
+  if (activeSocket && pairedDevice && targetPk) {
+    try {
+      await activeSocket.ensureConnected();
+      sendTaskCancel(activeSocket, pairedDevice, targetPk, reqId, "user_cancelled");
+    } catch {}
+  }
+
+  await saveAskThreads(askThreadsState);
+  syncElapsedTicker();
+  renderPeerPicker();
+  if (getActiveThreadKey() === threadKey) renderAskThread();
+  await dispatchNextQueuedFollowup(threadKey);
+}
+
+function snapshotCurrentPageContext() {
+  if (!attachPageContext || !activeCard) return null;
+  return {
+    page_id: cardKey(activeCard),
+    title: String(activeCard.title || "").slice(0, 140),
+    source_machine: String(activeCard.source_machine || "").slice(0, 80),
+    source_ref: String(activeCard.source_ref || "").slice(0, 140),
+  };
+}
+
+async function sendRemoteAsk({
+  overrideText = null,
+  overrideTargetPubkey = null,
+  overrideThreadKey = null,
+  existingUserMsgId = null,
+  overridePageContext = undefined,
+} = {}) {
   if (!activeSocket || !pairedDevice) return;
   const q = overrideText !== null ? String(overrideText).trim() : askInput.value.trim();
   if (!q) return;
 
-  const peers = getAskableMacPeers();
-  const target =
-    overrideTargetPubkey
-      ? peers.find((p) => p.pubkey === overrideTargetPubkey) || pickAutoTargetPeer()
-      : selectedPeerKey === "auto"
-        ? pickAutoTargetPeer()
-        : peers.find((p) => p.pubkey === selectedPeerKey) || null;
-  if (!target) {
-    peerHint.textContent = "No linked Mac available to answer.";
-    return;
-  }
-
-  // Capture prior conversation BEFORE pushing the new user turn
-  const conversation = buildConversationHistory();
+  const threadKey = overrideThreadKey ? threadKeyForPeer(overrideThreadKey) : getActiveThreadKey();
+  const thread = getOrCreateThread(threadKey);
 
   if (overrideText === null) {
     askInput.value = "";
     askInput.style.height = "auto";
   }
-  const reqId = crypto.randomUUID ? crypto.randomUUID() : `ask-${Date.now()}`;
-  const nowSec = Math.floor(Date.now() / 1000);
 
-  askMessages.push({ id: `${reqId}-u`, role: "user", text: q, ts: nowSec });
-  askMessages.push({
+  // Prevent colliding concurrent sends on the same thread: queue calmly until active turn settles
+  if (!existingUserMsgId && hasWorkingTurnInThread(thread)) {
+    const queuedId =
+      crypto.randomUUID
+        ? crypto.randomUUID()
+        : `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const nowSec = Math.floor(Date.now() / 1000);
+    thread.messages.push({
+      id: `${queuedId}-u`,
+      role: "user",
+      threadId: thread.threadId,
+      text: q,
+      ts: nowSec,
+      queuedSend: true,
+      queuedId,
+      queuedTargetPubkey: overrideTargetPubkey || null,
+      queuedPageContext:
+        overridePageContext !== undefined ? overridePageContext : snapshotCurrentPageContext(),
+    });
+    thread.updatedAt = nowSec;
+    await saveAskThreads(askThreadsState);
+    if (getActiveThreadKey() === threadKey) renderAskThread({ forceScrollBottom: true });
+    return;
+  }
+
+  const peers = getAskablePeers();
+  const explicitPeerPk =
+    overrideTargetPubkey || (threadKey.startsWith("peer:") ? threadKey.slice(5) : null);
+  const target = explicitPeerPk
+    ? peers.find((p) => p.pubkey === explicitPeerPk) ||
+      (threadKey === "auto" ? pickAutoTargetPeer(thread) : null)
+    : pickAutoTargetPeer(thread);
+  if (!target) {
+    peerHint.textContent = "No paired machine available to answer.";
+    return;
+  }
+
+  // Keep Auto sticky to the thread's answering machine
+  if (threadKey === "auto") {
+    thread.stickyPeerPubkey = target.pubkey;
+  }
+
+  // Capture prior conversation in THIS thread BEFORE pushing the new user turn
+  const conversation = buildConversationHistory(thread, { excludeMessageId: existingUserMsgId });
+
+  const reqId = crypto.randomUUID ? crypto.randomUUID() : `ask-${Date.now()}`;
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const sykeEntry = {
     id: reqId,
     role: "syke",
+    threadId: thread.threadId,
     machine: target.name,
     targetPubkey: target.pubkey,
     question: q,
     status: "working",
     statusText: `Encrypted → waiting for ${target.name}…`,
+    partialText: "",
     text: "",
     ts: nowSec,
-  });
-  await saveAskThread(askMessages);
-  renderAskThread();
+    startedAtMs: nowMs,
+    lastHeartbeatMs: nowMs,
+  };
+
+  // Mutate thread synchronously before any await so concurrent dispatches cannot double-send
+  if (existingUserMsgId) {
+    const uIdx = thread.messages.findIndex((m) => m && m.id === existingUserMsgId);
+    if (uIdx >= 0) {
+      const uMsg = thread.messages[uIdx];
+      uMsg.queuedSend = false;
+      delete uMsg.queuedId;
+      delete uMsg.queuedTargetPubkey;
+      delete uMsg.queuedPageContext;
+      uMsg.reqId = reqId;
+      thread.messages.splice(uIdx + 1, 0, sykeEntry);
+    } else {
+      thread.messages.push({ id: `${reqId}-u`, role: "user", threadId: thread.threadId, reqId, text: q, ts: nowSec });
+      thread.messages.push(sykeEntry);
+    }
+  } else {
+    thread.messages.push({ id: `${reqId}-u`, role: "user", threadId: thread.threadId, reqId, text: q, ts: nowSec });
+    thread.messages.push(sykeEntry);
+  }
+  thread.updatedAt = nowSec;
+  await saveAskThreads(askThreadsState);
+  syncElapsedTicker();
+  renderPeerPicker();
+  if (getActiveThreadKey() === threadKey) renderAskThread({ forceScrollBottom: true });
 
   const payload = {
     jsonrpc: "2.0",
     method: "message/send",
     id: reqId,
     request_id: reqId,
+    context_id: thread.threadId,
     question: q,
     sender_name: pairedDevice.deviceName || "Browser",
     params: {
       message: {
         role: "user",
         messageId: reqId,
+        contextId: thread.threadId,
         parts: [{ kind: "text", text: q }],
       },
     },
@@ -1360,23 +1955,22 @@ async function sendRemoteAsk({ overrideText = null, overrideTargetPubkey = null 
   if (conversation.length) {
     payload.conversation = conversation;
   }
-  if (attachPageContext && activeCard) {
-    payload.page_context = {
-      page_id: cardKey(activeCard),
-      title: String(activeCard.title || "").slice(0, 140),
-      source_machine: String(activeCard.source_machine || "").slice(0, 80),
-      source_ref: String(activeCard.source_ref || "").slice(0, 140),
-    };
+  const pageCtx =
+    overridePageContext !== undefined ? overridePageContext : snapshotCurrentPageContext();
+  if (pageCtx) {
+    payload.page_context = pageCtx;
   }
 
-  // If no working ACK arrives within 10 seconds, calmly mark queued (with Retry button)
+  // If no working ACK arrives within 10 seconds, calmly mark queued (with Cancel/Retry)
   const ackTimer = setTimeout(async () => {
-    const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
-    if (entry && entry.status === "working" && !entry.acked) {
-      entry.status = "queued";
-      entry.statusText = `Queued for ${target.name} — will answer automatically when it wakes.`;
-      await saveAskThread(askMessages);
-      renderAskThread();
+    const found = findAskMessageByReqId(reqId);
+    if (found && found.entry.status === "working" && !found.entry.acked) {
+      found.entry.status = "queued";
+      found.entry.statusText = `Queued for ${target.name} — will answer automatically when it wakes.`;
+      await saveAskThreads(askThreadsState);
+      syncElapsedTicker();
+      renderPeerPicker();
+      if (getActiveThreadKey() === found.threadKey) renderAskThread();
     }
   }, ACK_TIMEOUT_MS);
   activeAskTimers.set(reqId, ackTimer);
@@ -1393,7 +1987,7 @@ async function sendRemoteAsk({ overrideText = null, overrideTargetPubkey = null 
     }
     wrapAndSendEnvelope(activeSocket, pairedDevice, target.pubkey, "task/request", payload, 3600);
   } catch (err) {
-    // One clean reconnect retry in case iOS silently dropped the underlying TCP socket
+    // One clean reconnect retry in case a mobile OS silently dropped the underlying TCP socket
     try {
       if (reconnectPairedFn) {
         await reconnectPairedFn({ forceReconnect: true });
@@ -1403,12 +1997,14 @@ async function sendRemoteAsk({ overrideText = null, overrideTargetPubkey = null 
     } catch {}
     clearTimeout(ackTimer);
     activeAskTimers.delete(reqId);
-    const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
-    if (entry) {
-      entry.status = "error";
-      entry.text = `Could not reach your relay (${err.message || err}). Tap Retry once back online.`;
-      await saveAskThread(askMessages);
-      renderAskThread();
+    const found = findAskMessageByReqId(reqId);
+    if (found && found.entry.status !== "cancelled") {
+      found.entry.status = "error";
+      found.entry.text = `Could not reach your relay (${err.message || err}). Tap Retry once back online.`;
+      await saveAskThreads(askThreadsState);
+      syncElapsedTicker();
+      renderPeerPicker();
+      if (getActiveThreadKey() === found.threadKey) renderAskThread();
     }
   }
 }
@@ -1508,7 +2104,7 @@ function handleSelfRevokedIfNeeded(device, mySession) {
     eyebrow: "Device disconnected",
     dotState: "warn",
     heading: "This device was disconnected.",
-    body: "Access for this device was revoked from one of your Macs. Open `Pair phone` on your Mac or run `syke peers pair --browser`, then scan the QR code to link again.",
+    body: "Access for this device was revoked from a paired machine. Run `syke peers pair --browser` on your machine, then scan the QR code to link again.",
   });
   return true;
 }
@@ -1523,36 +2119,50 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
   revokedPubkeys = await loadRevokedPubkeys();
   peerRoster = await loadPeerRoster();
   savedPages = await loadCachedCards();
-  askMessages = await loadAskThread();
+  askThreadsState = await loadAskThreads();
   if (mySession !== sessionGen) return;
 
-  // Sweep stale unfinished spinners from prior sessions (>3m old) into clean retryable errors
+  // Restore last active thread selection if that peer is still paired
+  if (askThreadsState.activeKey && askThreadsState.activeKey.startsWith("peer:")) {
+    selectedPeerKey = askThreadsState.activeKey.slice(5);
+  } else {
+    selectedPeerKey = "auto";
+  }
+
+  // Sweep stale unfinished spinners across all threads (>3m since last heartbeat) into clean retryable errors
   const nowSecBoot = Math.floor(Date.now() / 1000);
+  const timeoutSec = Math.floor(WORKING_TIMEOUT_MS / 1000);
   let sweptStale = false;
-  for (let i = 0; i < askMessages.length; i += 1) {
-    const m = askMessages[i];
-    if (
-      m &&
-      m.role === "syke" &&
-      (m.status === "working" || m.status === "queued") &&
-      nowSecBoot - Number(m.ts || 0) > Math.floor(WORKING_TIMEOUT_MS / 1000)
-    ) {
-      if (!m.question && i > 0 && askMessages[i - 1] && askMessages[i - 1].role === "user") {
-        m.question = askMessages[i - 1].text;
+  for (const [tKey, thread] of Object.entries(askThreadsState.threads || {})) {
+    if (!thread || !Array.isArray(thread.messages)) continue;
+    for (let i = 0; i < thread.messages.length; i += 1) {
+      const m = thread.messages[i];
+      if (!m || m.role !== "syke") continue;
+      if (m.status === "working" || m.status === "queued") {
+        const lastBeatSec = Math.floor(Number(m.lastHeartbeatMs || Number(m.ts || 0) * 1000) / 1000);
+        if (nowSecBoot - lastBeatSec > timeoutSec) {
+          if (!m.question && i > 0 && thread.messages[i - 1] && thread.messages[i - 1].role === "user") {
+            m.question = thread.messages[i - 1].text;
+          }
+          m.status = "error";
+          m.partialText = "";
+          m.text = `No reply received from ${m.machine || "your paired machine"} — tap Retry to ask again.`;
+          sweptStale = true;
+        } else if (m.status === "working") {
+          scheduleWorkingDeadline(m.id, m.machine || "your paired machine", tKey);
+        }
       }
-      m.status = "error";
-      m.text = `No reply received from ${m.machine || "Mac"} — tap Retry to ask again.`;
-      sweptStale = true;
     }
   }
-  if (sweptStale) await saveAskThread(askMessages);
+  if (sweptStale) await saveAskThreads(askThreadsState);
+  syncElapsedTicker();
   syncMobileViewportHeight();
 
   if (handleSelfRevokedIfNeeded(device, mySession)) return;
 
   renderPagesList();
   renderPeerPicker();
-  renderAskThread();
+  renderAskThread({ forceScrollBottom: true });
 
   // Open requested `#page=<id>`, or last viewed page, or newest saved page — full screen first!
   let initialCard = null;
@@ -1584,7 +2194,7 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
       eyebrow: `Linked · ${device.deviceName}`,
       dotState: "live",
       heading: "Ready for your pages.",
-      body: "Save any HTML page on a linked Mac with `syke page save ./index.html`, or open Ask Syke in the top bar.",
+      body: "Save any HTML page on a paired machine with `syke page save ./index.html`, or open Ask Syke.",
     });
   }
 
@@ -1616,7 +2226,7 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
     inboxSubscribed = true;
     try {
       sock.subscribe("syke-inbox", inboxFilter());
-      probeAllMacPeers();
+      probeAllPeers();
     } catch {}
   };
 
@@ -1642,7 +2252,7 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
             eyebrow: "Page not found",
             dotState: "warn",
             heading: "This saved page isn't here yet.",
-            body: "It may have expired, been removed, or not finished syncing from your Mac. Tap Pages to open another saved page.",
+            body: "It may have expired, been removed, or not finished syncing from your paired machine. Tap Pages to open another saved page.",
           });
         }
       }, 2500);
@@ -1718,7 +2328,7 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
           ...prev,
           pubkey: senderLc,
           name: String(payload.name || prev.name || senderLc.slice(0, 12)),
-          os: String(payload.os || prev.os || "Mac"),
+          os: String(payload.os || prev.os || "unknown"),
           capabilities:
             payload.capabilities && typeof payload.capabilities === "object"
               ? payload.capabilities
@@ -1746,7 +2356,7 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
           ...prev,
           pubkey: senderLc,
           name: String(payload.name || prev.name || senderLc.slice(0, 12)),
-          os: String(payload.os || prev.os || "Mac"),
+          os: String(payload.os || prev.os || "unknown"),
           capabilities:
             payload.capabilities && typeof payload.capabilities === "object"
               ? payload.capabilities
@@ -1768,6 +2378,9 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
         await saveCachedCards(savedPages);
         if (mySession !== sessionGen) return;
         renderPagesList();
+        if (askDrawer.classList.contains("open")) {
+          renderAskThread();
+        }
 
         // Only act on the card that actually won monotonic page_rev merge!
         const winning = findCardByPageId(incomingId);
@@ -1808,49 +2421,166 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
       }
 
       if (type === "task/update" && payload) {
-        const reqId = String(payload.request_id || payload.id || "");
-        const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
-        if (entry && entry.status !== "done") {
+        const reqId = String(payload.request_id || payload.req_id || payload.id || "");
+        const found = findAskMessageByReqId(reqId);
+        if (found) {
+          const { threadKey, thread, entry } = found;
+          const expectedPk = String(entry.targetPubkey || "").toLowerCase();
+          if (expectedPk && senderLc && senderLc !== expectedPk) return;
+          if (entry.status === "done" || entry.status === "cancelled") return;
+          const stateVal = String(
+            (payload.status && payload.status.state) || payload.state || "working"
+          ).toLowerCase();
+          if (stateVal === "canceled" || stateVal === "cancelled") {
+            if (activeAskTimers.has(reqId)) {
+              clearTimeout(activeAskTimers.get(reqId));
+              activeAskTimers.delete(reqId);
+            }
+            entry.status = "cancelled";
+            entry.statusText = "Stopped";
+            entry.partialText = "";
+            entry.text = String((payload.status && payload.status.message) || "Stopped.");
+            await saveAskThreads(askThreadsState);
+            syncElapsedTicker();
+            renderPeerPicker();
+            if (getActiveThreadKey() === threadKey) renderAskThread();
+            await dispatchNextQueuedFollowup(threadKey);
+            return;
+          }
           entry.acked = true;
           entry.status = "working";
+          entry.lastHeartbeatMs = Date.now();
+          if (!entry.startedAtMs) {
+            entry.startedAtMs = Number(entry.ts || Math.floor(Date.now() / 1000)) * 1000;
+          }
           entry.machine = payload.machine || entry.machine;
-          entry.statusText =
-            (payload.status && payload.status.message) || `${entry.machine} is thinking…`;
-          scheduleWorkingDeadline(reqId, entry.machine || "Mac");
-          await saveAskThread(askMessages);
-          renderAskThread();
+          if (threadKey === "auto" && entry.threadId === thread.threadId && senderLc) {
+            thread.stickyPeerPubkey = senderLc;
+          }
+          const nextStatus =
+            (payload.status && payload.status.message) ||
+            payload.status_text ||
+            payload.progress ||
+            payload.message ||
+            `${entry.machine || "Syke"} is thinking…`;
+          entry.statusText = String(nextStatus);
+
+          const incomingPartial =
+            typeof payload.partial_text === "string"
+              ? payload.partial_text
+              : payload.status && typeof payload.status.partial_text === "string"
+                ? payload.status.partial_text
+                : null;
+          if (incomingPartial !== null) {
+            entry.partialText = incomingPartial.slice(0, MAX_PARTIAL_TEXT_CHARS);
+          } else if (typeof payload.delta === "string" && payload.delta) {
+            entry.partialText = `${entry.partialText || ""}${payload.delta}`.slice(
+              0,
+              MAX_PARTIAL_TEXT_CHARS
+            );
+          }
+
+          // Reset the working idle deadline on EVERY received task/update heartbeat
+          scheduleWorkingDeadline(reqId, entry.machine || "your paired machine", threadKey);
+          await saveAskThreads(askThreadsState);
+          syncElapsedTicker();
+          renderPeerPicker();
+          if (getActiveThreadKey() === threadKey) renderAskThread();
         }
         return;
       }
 
       if (type === "task/result" && payload) {
-        const reqId = String(payload.request_id || payload.id || "");
+        const reqId = String(payload.request_id || payload.req_id || payload.id || "");
+        const found = findAskMessageByReqId(reqId);
+        if (found) {
+          const expectedPk = String(found.entry.targetPubkey || "").toLowerCase();
+          if (expectedPk && senderLc && senderLc !== expectedPk) {
+            return;
+          }
+        }
         if (activeAskTimers.has(reqId)) {
           clearTimeout(activeAskTimers.get(reqId));
           activeAskTimers.delete(reqId);
         }
-        const machine = payload.machine || device.hostName || "Mac";
-        const text = payload.ok
-          ? String(payload.answer || "")
-          : `Error from ${machine}: ${payload.error || "Request failed"}`;
-        const entry = askMessages.find((m) => m.id === reqId && m.role === "syke");
-        if (entry) {
-          entry.status = payload.ok ? "done" : "error";
+        const isCanceled = Boolean(
+          payload.canceled ||
+            (payload.metadata && payload.metadata.canceled) ||
+            ["canceled", "cancelled"].includes(
+              String(
+                payload.state ||
+                  (payload.task && payload.task.status && payload.task.status.state) ||
+                  (payload.metadata && payload.metadata.state) ||
+                  ""
+              ).toLowerCase()
+            )
+        );
+        const machine = payload.machine || device.hostName || "Machine";
+        const resolvedStatus = isCanceled ? "cancelled" : payload.ok ? "done" : "error";
+        const text = isCanceled
+          ? "Stopped."
+          : payload.ok
+            ? String(payload.answer || "")
+            : `Error from ${machine}: ${payload.error || "Request failed"}`;
+        let targetThreadKey = null;
+        if (found) {
+          const { threadKey, thread, entry } = found;
+          targetThreadKey = threadKey;
+          if (entry.status === "cancelled") {
+            return;
+          }
+          entry.status = resolvedStatus;
+          if (isCanceled) {
+            entry.statusText = "Stopped";
+          }
           entry.machine = machine;
           entry.text = text;
+          entry.partialText = "";
           entry.ts = sentAt || Math.floor(Date.now() / 1000);
+          thread.updatedAt = entry.ts;
+          if (threadKey === "auto" && entry.threadId === thread.threadId && senderLc) {
+            thread.stickyPeerPubkey = senderLc;
+          }
         } else {
-          askMessages.push({
+          const incomingCtxId = String(
+            payload.context_id ||
+              (payload.metadata && payload.metadata.context_id) ||
+              payload.contextId ||
+              (payload.task && payload.task.contextId) ||
+              ""
+          ).trim();
+          const ctxThreadKey = findThreadKeyByContextId(incomingCtxId);
+          if (isCanceled && !ctxThreadKey) {
+            return;
+          }
+          if (ctxThreadKey) {
+            targetThreadKey = ctxThreadKey;
+          } else {
+            const peerKey = threadKeyForPeer(senderLc);
+            targetThreadKey =
+              askThreadsState.threads && askThreadsState.threads[peerKey] ? peerKey : "auto";
+          }
+          const thread = getOrCreateThread(targetThreadKey);
+          const ts = sentAt || Math.floor(Date.now() / 1000);
+          thread.messages.push({
             id: reqId || `ans-${Date.now()}`,
             role: "syke",
+            threadId: incomingCtxId || thread.threadId,
             machine,
-            status: payload.ok ? "done" : "error",
+            targetPubkey: senderLc,
+            status: resolvedStatus,
             text,
-            ts: sentAt || Math.floor(Date.now() / 1000),
+            ts,
           });
+          thread.updatedAt = ts;
         }
-        await saveAskThread(askMessages);
-        renderAskThread();
+        await saveAskThreads(askThreadsState);
+        syncElapsedTicker();
+        renderPeerPicker();
+        if (getActiveThreadKey() === targetThreadKey) renderAskThread();
+        if (targetThreadKey) {
+          await dispatchNextQueuedFollowup(targetThreadKey);
+        }
       }
     } catch {}
   };
@@ -1961,7 +2691,7 @@ async function startQrScanner() {
     qrVideo.muted = true;
     qrVideo.srcObject = qrStream;
     await qrVideo.play();
-    qrScanStatus.textContent = "Point at the QR code on your Mac…";
+    qrScanStatus.textContent = "Point at the pairing QR code…";
 
     const ctx = qrCanvas.getContext("2d", { willReadFrequently: true });
     const nativeDetector =
@@ -1978,7 +2708,7 @@ async function startQrScanner() {
         executePairing(candidate);
         return true;
       }
-      qrScanStatus.textContent = "Not a Syke pairing QR — point at your Mac screen…";
+      qrScanStatus.textContent = "Not a Syke pairing QR — point at your paired machine's screen…";
       return false;
     };
 
@@ -2034,7 +2764,7 @@ async function startQrScanner() {
       eyebrow: "Camera access needed",
       dotState: "warn",
       heading: "Allow camera access to scan QR.",
-      body: "Allow camera permission in Safari/iOS settings to scan your Mac's QR code, or open manual entry below.",
+      body: "Allow camera permission in your browser settings to scan the pairing QR code, or open manual entry below.",
       error: (err && err.message) || "",
     });
   }
@@ -2051,7 +2781,7 @@ async function executePairing(rawInvite) {
       eyebrow: "Pairing",
       dotState: "err",
       heading: "Invalid pairing code",
-      body: "Scan the QR code from your Mac (`syke peers pair --browser` or `Pair phone` in your Mac's Syke window).",
+      body: "Scan the pairing QR code from your machine (`syke peers pair --browser`).",
       error: "Please scan a valid Syke pairing QR code.",
     });
     return;
@@ -2062,7 +2792,7 @@ async function executePairing(rawInvite) {
   showCard({
     eyebrow: "Linking device",
     dotState: "warn",
-    heading: "Connecting to your Mac…",
+    heading: "Connecting to your paired machine…",
     body: "Creating a private revocable key directly on this device.",
   });
 
@@ -2072,7 +2802,7 @@ async function executePairing(rawInvite) {
       sasLabel.textContent = `Confirm this exact 6-digit code matches ${hostName}:`;
       sasBox.hidden = false;
       showCard({
-        eyebrow: "Approve on Mac",
+        eyebrow: "Approve pairing",
         dotState: "warn",
         heading: `Confirm on ${hostName}`,
         body: `Approve this device on ${hostName} once the 6-digit code matches.`,
@@ -2089,7 +2819,7 @@ async function executePairing(rawInvite) {
       eyebrow: "Pairing did not complete",
       dotState: "err",
       heading: "Could not link this device",
-      body: "Open a fresh 3-minute QR code on your Mac (`syke peers pair --browser` or `Pair phone`), then scan again.",
+      body: "Open a fresh 5-minute QR code on your machine (`syke peers pair --browser`), then scan again.",
       error: err.message || String(err),
     });
   }
@@ -2102,6 +2832,28 @@ stopQrScanBtn.addEventListener("click", () => {
   qrCtaBox.hidden = false;
   manualCodeDetails.hidden = false;
 });
+
+// Universal PWA install support for Android & Desktop Chromium browsers
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  if (installPwaBtn) installPwaBtn.hidden = false;
+});
+window.addEventListener("appinstalled", () => {
+  deferredInstallPrompt = null;
+  if (installPwaBtn) installPwaBtn.hidden = true;
+});
+if (installPwaBtn) {
+  installPwaBtn.addEventListener("click", async () => {
+    if (!deferredInstallPrompt) return;
+    try {
+      await deferredInstallPrompt.prompt();
+      await deferredInstallPrompt.userChoice;
+    } catch {}
+    deferredInstallPrompt = null;
+    installPwaBtn.hidden = true;
+  });
+}
 
 pairSubmitBtn.addEventListener("click", () => executePairing(pairCodeInput.value));
 pairCodeInput.addEventListener("keydown", (e) => {
@@ -2117,7 +2869,7 @@ pairInSafariAnywayBtn.addEventListener("click", () => {
 });
 
 copyPageHandoffBtn.addEventListener("click", () => {
-  copyTextWithFeedback(window.location.href, copyPageHandoffBtn, "Copy link", "Copied!");
+  copyTextWithFeedback(window.location.href, copyPageHandoffBtn, "Copy link", "Copied");
 });
 
 // --- Sandbox Messaging ---
@@ -2333,7 +3085,7 @@ async function boot() {
         iosStep2Text,
         "Open the **Syke** icon on your Home Screen — it pairs automatically with no second scan."
       );
-      pairInSafariAnywayBtn.textContent = "Or pair temporarily in Safari";
+      pairInSafariAnywayBtn.textContent = "Or pair temporarily in your browser";
       showCard({
         eyebrow: "One step left",
         dotState: "live",
@@ -2360,13 +3112,13 @@ async function boot() {
     showCard({
       eyebrow: "Private device link",
       dotState: "live",
-      heading: "Open this page in your linked Syke app.",
-      body: "This link carries no unlock key in the URL — only your paired devices can unlock it. Scan your Mac's QR code to link this device, or open the link in your Syke Home Screen app.",
+      heading: "Open this page in your paired Syke viewer.",
+      body: "This link carries no unlock key in the URL — only your paired devices can unlock it. Scan your machine's QR code to link this phone or browser, or open the link in your installed Syke app.",
     });
     return;
   }
 
-  // Mode 5: Unpaired Home — iOS Safari gets 2-step Home Screen guide; Home Screen PWA & desktop get instant QR scan!
+  // Mode 5: Unpaired Home — iOS Safari gets 2-step Home Screen guide; Android, PWA & desktop get instant QR scan!
   setAppMode("home");
   hideAllCardSubBoxes();
   howPrivateDetails.hidden = false;
@@ -2376,14 +3128,14 @@ async function boot() {
     iosStep2Text.textContent = "";
     appendInlineFormatted(
       iosStep2Text,
-      "Open the **Syke** icon on your Home Screen and tap **Scan QR on your Mac**."
+      "Open the **Syke** icon on your Home Screen and tap **Scan pairing QR**."
     );
-    pairInSafariAnywayBtn.textContent = "Or scan QR in Safari temporarily";
+    pairInSafariAnywayBtn.textContent = "Or scan QR in your browser temporarily";
     showCard({
-      eyebrow: "Syke for iPhone & iPad",
+      eyebrow: "Install on iOS",
       dotState: "live",
       heading: "Add Syke to your Home Screen.",
-      body: "Save Syke once to your Home Screen, then point your camera at the QR code on your Mac.",
+      body: "Save Syke once to your Home Screen, then point your camera at the pairing QR code on your machine.",
     });
     return;
   }
@@ -2394,7 +3146,7 @@ async function boot() {
     eyebrow: "Private Reader",
     dotState: "live",
     heading: "Your pages, unlocked on your device.",
-    body: "Run `syke peers pair --browser` on your Mac, then point your camera at the QR code.",
+    body: "Run `syke peers pair --browser` on your machine, then point your camera at the QR code.",
   });
 }
 

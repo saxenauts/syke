@@ -19,6 +19,9 @@ const PROTOCOL_V1 = "syke.protocol.v1";
 const MAX_FUTURE_SKEW_S = 300;
 const MAX_SEEN_IDS = 2000;
 const MAX_ASK_THREAD = 60;
+const MAX_ASK_THREADS = 24;
+const PAGE_REF_RE =
+  /(?:https?:\/\/[^\s"'<>()[\]#]+\/(?:index\.html)?|https?:\/\/[^\s"'<>()[\]#/]+|(?:^|[\s([`"':<]))#page=([0-9a-fA-F]{12,64})\b/gi;
 
 const LEGACY_TYPE_MAP = {
   page_card: "page/card",
@@ -124,14 +127,166 @@ export async function savePeerRoster(roster) {
   });
 }
 
+export function generateThreadId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `thr-${crypto.randomUUID()}`;
+  }
+  return `thr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function threadKeyForPeer(peerKey) {
+  const clean = String(peerKey || "").trim().toLowerCase();
+  if (!clean || clean === "auto") return "auto";
+  return clean.startsWith("peer:") ? clean : `peer:${clean}`;
+}
+
+export function createEmptyThread(stickyPeerPubkey = null, idFactory = generateThreadId) {
+  const sticky = stickyPeerPubkey ? String(stickyPeerPubkey).trim().toLowerCase() : null;
+  return {
+    threadId: idFactory(),
+    stickyPeerPubkey: sticky || null,
+    messages: [],
+    updatedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
+export function migrateLegacyAskThread(legacyList, idFactory = generateThreadId) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const list = Array.isArray(legacyList) ? legacyList.filter((m) => m && typeof m === "object") : [];
+  const threadId = idFactory();
+  let stickyPeerPubkey = null;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const m = list[i];
+    if (m.role === "syke" && m.targetPubkey) {
+      stickyPeerPubkey = String(m.targetPubkey).trim().toLowerCase();
+      break;
+    }
+  }
+  const messages = list.slice(-MAX_ASK_THREAD).map((m) => ({
+    ...m,
+    threadId: typeof m.threadId === "string" && m.threadId.trim() ? m.threadId.trim() : threadId,
+  }));
+  const lastTs = messages.length ? Number(messages[messages.length - 1].ts || nowSec) : nowSec;
+  return {
+    version: 2,
+    activeKey: "auto",
+    threads: {
+      auto: {
+        threadId,
+        stickyPeerPubkey,
+        messages,
+        updatedAt: lastTs || nowSec,
+      },
+    },
+  };
+}
+
+export function normalizeAskThreadsState(raw, idFactory = generateThreadId) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!raw || typeof raw !== "object" || !raw.threads || typeof raw.threads !== "object") {
+    return migrateLegacyAskThread([], idFactory);
+  }
+  const normalizedThreads = {};
+  for (const [rawKey, val] of Object.entries(raw.threads)) {
+    if (!val || typeof val !== "object") continue;
+    const key = threadKeyForPeer(rawKey);
+    const tid =
+      typeof val.threadId === "string" && val.threadId.trim() ? val.threadId.trim() : idFactory();
+    const defaultSticky = key.startsWith("peer:") ? key.slice(5) : null;
+    const sticky =
+      typeof val.stickyPeerPubkey === "string" && val.stickyPeerPubkey.trim()
+        ? val.stickyPeerPubkey.trim().toLowerCase()
+        : defaultSticky;
+    const rawMsgs = Array.isArray(val.messages)
+      ? val.messages.filter((m) => m && typeof m === "object")
+      : [];
+    const messages = rawMsgs.slice(-MAX_ASK_THREAD).map((m) => ({
+      ...m,
+      threadId: typeof m.threadId === "string" && m.threadId.trim() ? m.threadId.trim() : tid,
+    }));
+    normalizedThreads[key] = {
+      threadId: tid,
+      stickyPeerPubkey: sticky || null,
+      messages,
+      updatedAt: Number(val.updatedAt || nowSec),
+    };
+  }
+  if (!normalizedThreads.auto) {
+    normalizedThreads.auto = createEmptyThread(null, idFactory);
+  }
+  const rawActive = threadKeyForPeer(raw.activeKey || "auto");
+  const activeKey = normalizedThreads[rawActive] ? rawActive : "auto";
+  return {
+    version: 2,
+    activeKey,
+    threads: normalizedThreads,
+  };
+}
+
+export async function loadAskThreads() {
+  const storedV2 = await idbGet("ask_threads_v2");
+  if (storedV2 && typeof storedV2 === "object" && storedV2.version === 2 && storedV2.threads) {
+    return normalizeAskThreadsState(storedV2);
+  }
+  const legacy = await idbGet("ask_thread");
+  const migrated = migrateLegacyAskThread(legacy);
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    await saveAskThreads(migrated);
+  }
+  return migrated;
+}
+
+export async function saveAskThreads(state) {
+  const norm = normalizeAskThreadsState(state);
+  const entries = Object.entries(norm.threads);
+  if (entries.length > MAX_ASK_THREADS) {
+    const pinned = new Set(["auto", norm.activeKey]);
+    const kept = {};
+    for (const k of pinned) {
+      if (norm.threads[k]) kept[k] = norm.threads[k];
+    }
+    const rest = entries
+      .filter(([k]) => !pinned.has(k))
+      .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0));
+    for (const [k, v] of rest) {
+      if (Object.keys(kept).length >= MAX_ASK_THREADS) break;
+      kept[k] = v;
+    }
+    norm.threads = kept;
+  }
+  await idbSet("ask_threads_v2", norm);
+}
+
 export async function loadAskThread() {
-  const list = await idbGet("ask_thread");
-  return Array.isArray(list) ? list : [];
+  const state = await loadAskThreads();
+  return (state.threads && state.threads.auto && state.threads.auto.messages) || [];
 }
 
 export async function saveAskThread(items) {
+  const state = await loadAskThreads();
+  const auto = state.threads.auto || createEmptyThread(null);
   const trimmed = Array.isArray(items) ? items.slice(-MAX_ASK_THREAD) : [];
-  await idbSet("ask_thread", trimmed);
+  auto.messages = trimmed;
+  auto.updatedAt = Math.floor(Date.now() / 1000);
+  state.threads.auto = auto;
+  await saveAskThreads(state);
+}
+
+export function extractPageRefsFromText(text) {
+  const raw = String(text || "");
+  if (!raw || !raw.includes("#page=")) return [];
+  const seen = new Set();
+  const out = [];
+  PAGE_REF_RE.lastIndex = 0;
+  let match;
+  while ((match = PAGE_REF_RE.exec(raw)) !== null) {
+    const id = String(match[1] || "").toLowerCase();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
 }
 
 export async function loadLastPageId() {
@@ -584,7 +739,7 @@ export class BrowserRelaySocket {
 export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
   const inv = decodePairingCode(inviteCode);
   if (Date.now() / 1000 > inv.expiresAt) {
-    throw new Error("Pairing code expired — run `syke peers pair --browser` again on your Mac.");
+    throw new Error("Pairing code expired — run `syke peers pair --browser` again on your machine.");
   }
   await requestPersistentStorage();
   const sk = generateSecretKey();
@@ -595,10 +750,20 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
   const sock = new BrowserRelaySocket(inv.relayWs, sk, { autoReconnect: false });
   await sock.connect();
 
+  const ua = navigator.userAgent || "";
   const isIPad =
-    /iPad/.test(navigator.userAgent) ||
+    /iPad/.test(ua) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  const deviceName = isIPad ? "iPad" : /iPhone/.test(navigator.userAgent) ? "iPhone" : "Browser";
+  const isAndroid = /Android/i.test(ua);
+  const deviceName = isIPad
+    ? "iPad"
+    : /iPhone/.test(ua)
+      ? "iPhone"
+      : isAndroid
+        ? /Mobile/i.test(ua)
+          ? "Android"
+          : "Android Tablet"
+        : "Browser";
   const convKey = nip44.v2.utils.getConversationKey(sk, inv.ownerPubkey);
   const reqBody = JSON.stringify({
     type: "pair_request",
@@ -626,7 +791,7 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
     const deadlineMs = Math.max(5000, inv.expiresAt * 1000 - Date.now());
     const timer = setTimeout(() => {
       sock.close();
-      reject(new Error("Timed out waiting for approval on your Mac."));
+      reject(new Error("Timed out waiting for approval on your paired machine."));
     }, deadlineMs);
 
     sock.onMessage(async (msg) => {
@@ -679,7 +844,7 @@ export async function startBrowserPairing(inviteCode, onSafetyCodeReady) {
           [inv.hostPubkey]: {
             pubkey: inv.hostPubkey,
             name: inv.hostName,
-            os: "Darwin",
+            os: "unknown",
             is_admin: true,
             capabilities: { remote_ask: true, pages: true, protocol: PROTOCOL_V2 },
             active_projects: [],
@@ -773,6 +938,27 @@ export function sendPeerPing(sock, paired, receiverPubkey, pingId) {
       sent_ms: Date.now(),
     },
     60
+  );
+}
+
+export function sendTaskCancel(sock, paired, receiverPubkey, reqId, reason = "user_cancelled") {
+  const cleanId = String(reqId || "").trim();
+  if (!cleanId) throw new Error("Missing req_id for task/cancel");
+  return wrapAndSendEnvelope(
+    sock,
+    paired,
+    receiverPubkey,
+    "task/cancel",
+    {
+      jsonrpc: "2.0",
+      method: "tasks/cancel",
+      id: cleanId,
+      req_id: cleanId,
+      request_id: cleanId,
+      reason: String(reason || "user_cancelled"),
+      params: { id: cleanId },
+    },
+    120
   );
 }
 
