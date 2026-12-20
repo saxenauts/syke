@@ -224,7 +224,7 @@ def _run_agent_setup(
         provider_choices = [
             {
                 "id": item.get("id"),
-                "label": item.get("label"),
+                "label": item.get("label") or item.get("id"),
                 "oauth": bool(item.get("oauth")),
                 "ready": bool(item.get("ready")),
                 "default_model": item.get("default_model"),
@@ -245,9 +245,9 @@ def _run_agent_setup(
                 "After authentication, rerun the setup command."
             ),
             "auth_options": {
-                "oauth": "syke auth login <provider> --use",
-                "api_key": "syke auth set <provider> --api-key <KEY> --use",
-                "inspect": "syke auth status --json",
+                "oauth": "syke setup auth login <provider> --use",
+                "api_key": "syke setup auth set <provider> --api-key <KEY> --use",
+                "inspect": "syke setup auth status --json",
             },
             "next_steps": [
                 "Choose a provider from provider_choices and run the matching auth option",
@@ -267,7 +267,7 @@ def _run_agent_setup(
             "status": "failed",
             "error": f"Provider verification failed: {exc}",
             "next_steps": [
-                "syke auth status --json",
+                "syke setup auth status --json",
                 rerun_command,
             ],
             "exit_code": EXIT_RUNTIME,
@@ -296,7 +296,7 @@ def _run_agent_setup(
         return {
             "status": "failed",
             "error": f"Background service is required for setup: {detail}",
-            "next_steps": ["syke doctor", rerun_command],
+            "next_steps": ["syke trust doctor", rerun_command],
             "exit_code": 1,
         }
 
@@ -328,24 +328,58 @@ def _run_agent_setup(
             "status": "failed",
             "error": f"Background launch failed: {launch_error}",
             "onboarding": onboarding,
-            "next_steps": ["syke doctor", rerun_command],
+            "next_steps": ["syke trust doctor", rerun_command],
             "exit_code": 1,
         }
+    harnesses_installed: list[str] = []
+    harnesses_ok = True
+    try:
+        import logging
+
+        from syke.distribution.context_files import _get_skill_content, install_skill
+        from syke.distribution.hooks import install_harness_integrations
+        from syke.observe.bootstrap import ensure_adapters
+        from syke.runtime.workspace import WORKSPACE_ROOT
+
+        quiet_loggers = [
+            logging.getLogger("syke.observe"),
+            logging.getLogger("syke.distribution"),
+        ]
+        prev_levels = [lg.level for lg in quiet_loggers]
+        for lg in quiet_loggers:
+            lg.setLevel(logging.WARNING)
+        try:
+            WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+            for res in ensure_adapters(WORKSPACE_ROOT):
+                if res.status == "installed":
+                    harnesses_installed.append(f"adapter:{res.source}")
+            skill_content = _get_skill_content()
+            harnesses_installed.extend(str(p) for p in install_skill())
+            harnesses_installed.extend(str(p) for p in install_harness_integrations(skill_content))
+        finally:
+            for lg, prev in zip(quiet_loggers, prev_levels, strict=True):
+                lg.setLevel(prev)
+    except Exception:
+        harnesses_ok = False
+
     instructions = (
         "Setup is complete. Background ingestion and synthesis are running now. "
         f"This takes about {est} minutes based on {total_files} detected files. "
         "The user can start using syke ask and add records with syke record immediately — "
         "ordinary synthesis considers those records as it updates memory. "
         "Do NOT run syke setup again. "
-        "Check progress with: syke status --json"
+        "Check progress with: syke trust status --json"
     )
     next_steps = [
         'syke ask "what am I working on?"',
-        "syke status --json",
+        "syke --json",
+        "syke peers join <invite>",
+        "syke peers pair",
+        "syke trust status --json",
     ]
     if filesystem_access.get("applicable") and not filesystem_access.get("ok"):
         instructions += f" Protected-folder access is incomplete: {filesystem_access['detail']}."
-        next_steps.insert(0, "syke doctor")
+        next_steps.insert(0, "syke trust doctor")
     return {
         "status": "complete",
         "user": user_id,
@@ -359,6 +393,11 @@ def _run_agent_setup(
         "daemon_persistence": daemon_info.get("persistence"),
         "daemon_detail": daemon_info.get("detail"),
         "filesystem_access": filesystem_access,
+        "harnesses": {
+            "ok": harnesses_ok,
+            "installed_count": len(harnesses_installed),
+            "installed": harnesses_installed,
+        },
         "monitor": str(log_path) if log_path else None,
         "onboarding": onboarding,
         "instructions": instructions,
@@ -367,8 +406,12 @@ def _run_agent_setup(
     }
 
 
-@click.command(
-    short_help="Review and apply local memory setup.",
+@click.group(
+    invoke_without_command=True,
+    short_help=(
+        "Onboarding (--agent), provider auth, daemon, web, spaces, unified config, "
+        "relay, harnesses, update."
+    ),
     help=(
         "Inspect current setup state, then apply the approved local memory plan.\n\n"
         "Agents: use --agent for structured setup and follow its status and next_steps. "
@@ -389,6 +432,12 @@ def _run_agent_setup(
     "--json", "use_json", is_flag=True, help="Inspect setup state as JSON without side effects"
 )
 @click.option(
+    "--all-models",
+    "all_models",
+    is_flag=True,
+    help="Include full model lists for all providers in --json output",
+)
+@click.option(
     "--agent",
     "agent_mode",
     is_flag=True,
@@ -405,10 +454,14 @@ def setup(
     ctx: click.Context,
     yes: bool,
     use_json: bool,
+    all_models: bool,
     agent_mode: bool,
     selected_sources_cli: tuple[str, ...],
 ) -> None:
     """Inspect current setup state, then apply the approved local memory plan."""
+    if ctx.invoked_subcommand is not None:
+        return
+
     from syke.llm.env import resolve_provider
 
     user_id = ctx.obj["user"]
@@ -423,12 +476,15 @@ def setup(
         return
 
     if use_json:
+        inspect_kwargs: dict[str, object] = {
+            "user_id": user_id,
+            "cli_provider": ctx.obj.get("provider"),
+        }
+        if all_models:
+            inspect_kwargs["all_models"] = True
         click.echo(
             json.dumps(
-                build_setup_inspect_payload(
-                    user_id=user_id,
-                    cli_provider=ctx.obj.get("provider"),
-                ),
+                build_setup_inspect_payload(**inspect_kwargs),  # type: ignore[arg-type]
                 indent=2,
             )
         )
@@ -504,14 +560,14 @@ def setup(
         has_provider = True
     else:
         raise SykeAuthException(
-            "Setup requires a configured provider. Run `syke auth set <provider> ... --use`, "
-            "`syke auth login <provider> --use`, or rerun setup interactively."
+            "Setup requires a configured provider. Run `syke setup auth set <provider> ... --use`, "
+            "`syke setup auth login <provider> --use`, or rerun setup interactively."
         )
 
     if not has_provider:
         raise SykeAuthException(
-            "Setup requires a configured provider. Run `syke auth set <provider> ... --use`, "
-            "`syke auth login <provider> --use`, or rerun setup interactively."
+            "Setup requires a configured provider. Run `syke setup auth set <provider> ... --use`, "
+            "`syke setup auth login <provider> --use`, or rerun setup interactively."
         )
 
     provider_info = provider_payload(ctx.obj.get("provider"))
@@ -556,7 +612,7 @@ def setup(
                 **daemon_info,
                 "detail": str(exc),
                 "remediation": (
-                    "Install a managed build with `syke install-current` or fix the "
+                    "Install a managed build with `syke setup update` or fix the "
                     "local installer tooling, then rerun setup."
                 ),
             }
@@ -632,14 +688,17 @@ def setup(
     console.print("  [dim]Your agents already know how to use Syke via the skill file.[/dim]")
     console.print("  [dim]You can also use it directly:[/dim]")
     console.print()
-    console.print('    syke ask "…"       [dim]deep recall across all sessions[/dim]')
-    console.print('    syke record "…"    [dim]send evidence to the next synthesis[/dim]')
-    console.print("    syke memex         [dim]read the current memex[/dim]")
-    console.print("    syke status        [dim]check what's connected[/dim]")
+    console.print('    syke ask "…"            [dim]deep recall across all sessions[/dim]')
+    console.print('    syke record "…"         [dim]send evidence to the next synthesis[/dim]')
+    console.print("    syke memex              [dim]read the current memex[/dim]")
+    console.print("    syke trust status       [dim]check what's connected[/dim]")
+    console.print("    syke peers pair         [dim]pair another machine, phone, or browser[/dim]")
+    console.print("    syke peers join <code>  [dim]connect to an existing Syke mesh[/dim]")
 
     render_section("Monitor")
     console.print(f"  tail -f {log_path}")
-    console.print("  syke status")
+    console.print("  syke trust status")
+    console.print("  syke trust doctor")
 
     console.print()
     console.print("[dim]Try it now:[/dim]")
@@ -647,3 +706,660 @@ def setup(
 
     if sys.stdin.isatty() and not yes:
         click.pause("\nPress any key to close setup.")
+
+
+@setup.command("harnesses")
+@click.option("--fix", is_flag=True, help="Install/repair adapters, SKILL.md, and harness hooks")
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+@click.pass_context
+def setup_harnesses(ctx: click.Context, fix: bool, use_json: bool) -> None:
+    """Audit or repair AI harness adapters, SKILL.md copies, and SessionStart/PreToolUse hooks."""
+    from syke.distribution.context_files import _get_skill_content, install_skill
+    from syke.distribution.hooks import audit_skills_and_hooks, install_harness_integrations
+    from syke.observe.bootstrap import ensure_adapters
+    from syke.runtime.workspace import WORKSPACE_ROOT
+
+    repaired: list[str] = []
+    adapter_results: list[dict[str, str]] = []
+    skill_content = _get_skill_content()
+
+    if fix:
+        import logging
+
+        quiet_loggers = [
+            logging.getLogger("syke.observe"),
+            logging.getLogger("syke.distribution"),
+        ]
+        prev_levels = [lg.level for lg in quiet_loggers]
+        if use_json:
+            for lg in quiet_loggers:
+                lg.setLevel(logging.WARNING)
+        try:
+            WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+            for res in ensure_adapters(WORKSPACE_ROOT):
+                adapter_results.append(
+                    {"source": res.source, "status": res.status, "detail": res.detail}
+                )
+                if res.status == "installed":
+                    repaired.append(f"adapter:{res.source}")
+            repaired.extend(str(p) for p in install_skill())
+            repaired.extend(str(p) for p in install_harness_integrations(skill_content))
+        finally:
+            if use_json:
+                for lg, prev in zip(quiet_loggers, prev_levels, strict=True):
+                    lg.setLevel(prev)
+
+    audit = audit_skills_and_hooks(skill_content)
+    payload: dict[str, object] = {
+        "ok": bool(audit.get("ok", True)),
+        "expected_skill_sha": audit.get("expected_skill_sha"),
+        "checks": audit.get("checks", []),
+    }
+    if fix:
+        payload["repaired"] = repaired
+        payload["adapters"] = adapter_results
+
+    if use_json:
+        click.echo(json.dumps(payload, indent=2))
+    else:
+        console.print(
+            f"[bold]Syke Harnesses[/bold] "
+            f"[dim](canonical SKILL.md sha256 {audit['expected_skill_sha']})[/dim]"
+        )
+        if fix:
+            console.print(f"[green]✓[/green] Updated/installed {len(repaired)} item(s).")
+        checks = cast(list[dict[str, object]], audit.get("checks") or [])
+        for chk in checks:
+            mark = "[green]✓[/green]" if chk.get("ok") else "[red]✗[/red]"
+            console.print(f"  {mark} {chk['name']}: [dim]{chk['detail']}[/dim]")
+        if not checks:
+            console.print("  [dim]No supported harness directories detected.[/dim]")
+        if not payload["ok"] and not fix:
+            console.print("\n[dim]Run `syke setup harnesses --fix` to repair.[/dim]")
+
+    if not payload["ok"]:
+        ctx.exit(1)
+
+
+@setup.command("update")
+@click.option("--yes", "-y", is_flag=True, help="Skip confirmation prompt")
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+@click.pass_context
+def setup_update(ctx: click.Context, yes: bool, use_json: bool) -> None:
+    """Update Syke (source checkout or PyPI), refresh harness skills/hooks, and restart daemon."""
+    from syke.cli_commands.daemon import self_update
+    from syke.distribution.context_files import _get_skill_content, install_skill
+    from syke.distribution.hooks import install_harness_integrations
+
+    user_id = ctx.obj["user"]
+    mode = "source_checkout" if _is_source_install() else "package"
+    if _is_source_install():
+        run_managed_checkout_install(
+            user_id=user_id,
+            installer="auto",
+            restart_daemon=True,
+            prompt=not yes,
+        )
+    else:
+        ctx.invoke(self_update, yes=yes)
+
+    refreshed: list[str] = []
+    try:
+        skill_content = _get_skill_content()
+        refreshed.extend(str(p) for p in install_skill())
+        refreshed.extend(str(p) for p in install_harness_integrations(skill_content))
+    except Exception:
+        pass
+
+    if use_json:
+        click.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "mode": mode,
+                    "harnesses_refreshed": refreshed,
+                },
+                indent=2,
+            )
+        )
+        return
+    if refreshed:
+        console.print(f"[green]✓[/green] Refreshed {len(refreshed)} harness file(s).")
+
+
+@setup.group(
+    "spaces",
+    invoke_without_command=True,
+    short_help="Manage isolated workspace Spaces (including local-only walls).",
+)
+@click.option("--json", "use_json", is_flag=True, help="Output configured Spaces as JSON")
+@click.pass_context
+def setup_spaces(ctx: click.Context, use_json: bool) -> None:
+    """Manage workspace Spaces in ~/.syke/spaces.json (list, add, remove, check)."""
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(setup_spaces_list, use_json=use_json)
+
+
+@setup_spaces.command("list")
+@click.option("--json", "use_json", is_flag=True, help="Output configured Spaces as JSON")
+def setup_spaces_list(use_json: bool) -> None:
+    """List all configured Spaces."""
+    from syke.spaces import load_spaces, spaces_config_path
+
+    home = Path.home()
+    reg = load_spaces(home=home)
+    cfg_path = spaces_config_path(home=home)
+    items = [sp.to_dict() for sp in reg.spaces]
+
+    if use_json:
+        click.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "path": str(cfg_path),
+                    "count": len(items),
+                    "spaces": items,
+                },
+                indent=2,
+            )
+        )
+        return
+
+    if not reg.spaces:
+        console.print(
+            "[dim]No Spaces configured. Add one with: "
+            "syke setup spaces add <id> <root> [--local][/dim]"
+        )
+        return
+
+    console.print(f"[bold]Syke Spaces[/bold]  [dim]({cfg_path})[/dim]")
+    for sp in reg.spaces:
+        mode = "[yellow]local-only[/yellow]" if sp.local_only else "[green]synced[/green]"
+        console.print(f"  [bold]{sp.id}[/bold]  {sp.name}  ({mode})")
+        for root in sp.roots:
+            console.print(f"    [dim]{root}[/dim]")
+
+
+@setup_spaces.command("add")
+@click.argument("space_id")
+@click.argument("root")
+@click.option(
+    "--root",
+    "extra_roots",
+    multiple=True,
+    help="Additional root directory for this Space (repeatable)",
+)
+@click.option("--name", default=None, help="Display label for this Space (defaults to id)")
+@click.option(
+    "--local",
+    "--local-only",
+    "local_only",
+    is_flag=True,
+    help="Enforce strict local-only wall (never synced to peers or uploaded to cloud)",
+)
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+@click.pass_context
+def setup_spaces_add(
+    ctx: click.Context,
+    space_id: str,
+    root: str,
+    extra_roots: tuple[str, ...],
+    name: str | None,
+    local_only: bool,
+    use_json: bool,
+) -> None:
+    """Register or update a Space root (automatically migrates existing pins for --local)."""
+    from syke.pages.store import migrate_local_only_pins
+    from syke.spaces import add_space, spaces_config_path
+
+    home = Path.home()
+    all_roots = [root, *extra_roots]
+    try:
+        entry = add_space(
+            space_id,
+            all_roots,
+            name=name,
+            local_only=local_only,
+            home=home,
+        )
+    except ValueError as exc:
+        if use_json:
+            click.echo(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            console.print(f"[red]Error:[/red] {exc}")
+        ctx.exit(2)
+        return
+
+    migrated_pins = migrate_local_only_pins(home=home) if entry.local_only else 0
+    cfg_path = spaces_config_path(home=home)
+
+    if use_json:
+        click.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "space": entry.to_dict(),
+                    "migrated_pins": migrated_pins,
+                    "path": str(cfg_path),
+                },
+                indent=2,
+            )
+        )
+        return
+
+    mode = "local-only" if entry.local_only else "synced"
+    console.print(f"[green]✓[/green] Saved Space [bold]{entry.id}[/bold] ({entry.name}) [{mode}]")
+    for r in entry.roots:
+        console.print(f"  root: [dim]{r}[/dim]")
+    if migrated_pins > 0:
+        console.print(
+            f"  [yellow]migrated:[/yellow] marked {migrated_pins} "
+            "existing saved page pin(s) as local_only"
+        )
+
+
+@setup_spaces.command("remove")
+@click.argument("space_id")
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+@click.pass_context
+def setup_spaces_remove(ctx: click.Context, space_id: str, use_json: bool) -> None:
+    """Remove a configured Space by id."""
+    from syke.spaces import remove_space, spaces_config_path
+
+    home = Path.home()
+    removed = remove_space(space_id, home=home)
+    if not removed:
+        err_msg = f"No Space found with id {space_id!r}"
+        if use_json:
+            click.echo(json.dumps({"ok": False, "error": err_msg}, indent=2))
+        else:
+            console.print(f"[yellow]{err_msg}[/yellow]")
+        ctx.exit(1)
+        return
+
+    if use_json:
+        click.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "removed": space_id.strip().lower(),
+                    "path": str(spaces_config_path(home=home)),
+                },
+                indent=2,
+            )
+        )
+        return
+    console.print(f"[green]✓[/green] Removed Space [bold]{space_id.strip().lower()}[/bold]")
+
+
+@setup_spaces.command("check")
+@click.argument("path", required=False, default=None)
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+def setup_spaces_check(path: str | None, use_json: bool) -> None:
+    """Check which Space (if any) matches PATH (defaults to current working directory)."""
+    from syke.spaces import has_symlink_component, load_spaces
+
+    home = Path.home()
+    target = Path(path).expanduser() if path else Path.cwd()
+    resolved = Path(os.path.realpath(str(target)))
+    reg = load_spaces(home=home)
+    matched = reg.resolve_for_path(target)
+    symlink_hit = has_symlink_component(target)
+
+    payload: dict[str, object] = {
+        "ok": True,
+        "path": str(target),
+        "resolved_path": str(resolved),
+        "matched": matched is not None,
+        "space": matched.to_dict() if matched is not None else None,
+        "local_only": bool(matched and matched.local_only),
+        "has_symlink_component": symlink_hit,
+    }
+    if use_json:
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    if matched is None:
+        console.print(f"[dim]No Space matched for {target}[/dim]")
+        return
+
+    mode = "[yellow]local-only[/yellow]" if matched.local_only else "[green]synced[/green]"
+    console.print(f"[bold]{matched.id}[/bold] ({matched.name})  {mode}")
+    console.print(f"  path: [dim]{resolved}[/dim]")
+    if symlink_hit:
+        console.print("  [yellow]note:[/yellow] path includes a symlink component")
+
+
+@setup.group(
+    "pi",
+    invoke_without_command=True,
+    short_help="Inspect or upgrade Syke's local Pi runtime.",
+)
+@click.option("--check", is_flag=True, help="Query npm for available Pi runtime updates")
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+@click.pass_context
+def setup_pi(ctx: click.Context, check: bool, use_json: bool) -> None:
+    """Inspect or safely upgrade Syke's local Pi runtime (status, upgrade)."""
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(setup_pi_status, check=check, use_json=use_json)
+
+
+@setup_pi.command("status")
+@click.option("--check", is_flag=True, help="Query npm for available Pi runtime updates")
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+@click.pass_context
+def setup_pi_status(ctx: click.Context, check: bool, use_json: bool) -> None:
+    """Show installed Pi runtime version and optionally check npm for updates."""
+    from syke.llm.pi_install import (
+        PI_MIN_VERSION,
+        PI_PACKAGE_VERSION,
+        check_pi_updates,
+        get_installed_pi_version,
+    )
+
+    installed = get_installed_pi_version()
+    payload: dict[str, object] = {
+        "ok": True,
+        "installed": installed,
+        "min_version": PI_MIN_VERSION,
+        "baseline_version": PI_PACKAGE_VERSION,
+    }
+    if check:
+        update_info = check_pi_updates()
+        payload.update(
+            {
+                "ok": bool(update_info.get("ok")),
+                "latest": update_info.get("latest"),
+                "update_available": bool(update_info.get("update_available")),
+                "dist_tags": update_info.get("dist_tags", {}),
+                "error": update_info.get("error"),
+            }
+        )
+
+    if use_json:
+        click.echo(json.dumps(payload, indent=2))
+        if not payload["ok"]:
+            ctx.exit(1)
+        return
+
+    console.print("[bold]Syke Pi Runtime[/bold]")
+    if installed:
+        console.print(f"  installed: [cyan]{installed}[/cyan]  [dim](min {PI_MIN_VERSION})[/dim]")
+    else:
+        console.print("  installed: [yellow](not installed)[/yellow]")
+    if check:
+        if payload["ok"]:
+            latest = payload.get("latest")
+            if payload.get("update_available"):
+                console.print(
+                    f"  latest:    [green]{latest}[/green]  "
+                    "[dim](run `syke setup pi upgrade` to update)[/dim]"
+                )
+            else:
+                console.print(f"  latest:    [dim]{latest} (up to date)[/dim]")
+        else:
+            console.print(f"  [red]check failed:[/red] {payload.get('error')}")
+            ctx.exit(1)
+
+
+@setup_pi.command("upgrade")
+@click.option(
+    "--version",
+    "target_version",
+    default="latest",
+    show_default=True,
+    help="Target Pi semver or 'latest'",
+)
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+@click.pass_context
+def setup_pi_upgrade(ctx: click.Context, target_version: str, use_json: bool) -> None:
+    """Stage, smoke-test, and atomically upgrade Syke's local Pi runtime."""
+    from syke.llm.pi_install import upgrade_pi_runtime
+
+    result = upgrade_pi_runtime(target_version)
+    if use_json:
+        click.echo(json.dumps(result, indent=2))
+        if not result.get("ok"):
+            ctx.exit(1)
+        return
+
+    if result.get("ok"):
+        console.print(f"[green]✓[/green] {result.get('message')}")
+        return
+
+    console.print(f"[red]✗[/red] {result.get('message')}")
+    if result.get("error") and result.get("error") != result.get("message"):
+        console.print(f"  [dim]{result.get('error')}[/dim]")
+    ctx.exit(1)
+
+
+@setup.group(
+    "relay",
+    short_help="Self-host your relay: owner key (id), switch to it (use), health (check).",
+)
+def setup_relay() -> None:
+    """Self-host a relay in three steps: `id` prints your owner key for the relay's .env,
+    `docker compose up -d` starts it on your server, and `use <url>` points this machine at it.
+    """
+
+
+def _relay_check_payload(relay_url: str) -> dict[str, object]:
+    """Probe /healthz and whether the relay accepts this machine's key (never writes)."""
+    from syke.cli_commands.config import _read_owner_pubkey_readonly
+    from syke.net.blossom import BlossomClient, BlossomError
+    from syke.net.keys import load_active_upload_identity, probe_relay_write_access
+
+    owner_pubkey = _read_owner_pubkey_readonly()
+    out: dict[str, object] = {
+        "relay_url": relay_url,
+        "owner_pubkey": owner_pubkey,
+        "reachable": False,
+        "health": None,
+        "access": "skipped",
+    }
+    try:
+        health = BlossomClient(relay_url).healthz()
+    except BlossomError as exc:
+        out["ok"] = False
+        out["error"] = str(exc)
+        out["hint"] = f"Is the relay running? Try: curl {relay_url}/healthz"
+        return out
+    out["reachable"] = True
+    out["health"] = health
+
+    if owner_pubkey:
+        access, detail = probe_relay_write_access(relay_url, load_active_upload_identity())
+        out["access"] = access
+        if detail:
+            out["access_detail"] = detail
+    env_line = f"SYKE_OWNER_PUBKEYS={owner_pubkey or '<hex>'}"
+    if health.get("owner_count") == 0:
+        out["hint"] = f"The relay has no owner key yet. Set {env_line} in its .env and restart it."
+    elif out["access"] == "restricted":
+        out["hint"] = (
+            f"The relay does not accept this machine's key. Add {env_line} on the relay, "
+            "or pair this machine from one the relay already accepts."
+        )
+    elif out["access"] == "skipped":
+        out["hint"] = "No owner key on this machine yet. Run: syke setup relay id"
+    out["ok"] = out["access"] in {"authorized", "unknown"} and health.get("owner_count") != 0
+    return out
+
+
+def _print_relay_check(check: dict[str, object]) -> None:
+    health = check.get("health") if isinstance(check.get("health"), dict) else {}
+    if check.get("reachable"):
+        console.print(
+            f"  [green]✓[/green] reachable  [dim](syke-relay {health.get('version', '?')}, "
+            f"{health.get('owner_count', '?')} owner key(s))[/dim]"
+        )
+    else:
+        console.print(f"  [red]✗[/red] unreachable: {check.get('error')}")
+    access = check.get("access")
+    if access == "authorized":
+        console.print("  [green]✓[/green] accepts this machine's key")
+    elif access == "restricted":
+        console.print(f"  [red]✗[/red] rejects this machine's key ({check.get('access_detail')})")
+    elif access == "unknown":
+        console.print("  [dim]· key check not supported by this relay[/dim]")
+    elif access == "unreachable":
+        console.print(f"  [red]✗[/red] key check failed: {check.get('access_detail')}")
+    if check.get("hint"):
+        console.print(f"  [yellow]→[/yellow] {check['hint']}")
+
+
+@setup_relay.command("id")
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+def setup_relay_id(use_json: bool) -> None:
+    """Print your 64-hex owner pubkey for SYKE_OWNER_PUBKEYS (creates it on a fresh machine)."""
+    from syke.cli_commands.config import _read_owner_pubkey_readonly
+    from syke.net.keys import SELF_HOST_RELAY_GUIDE_URL, load_or_create_owner_identity
+
+    owner_pubkey = _read_owner_pubkey_readonly()
+    created = owner_pubkey is None
+    if owner_pubkey is None:
+        owner_pubkey = load_or_create_owner_identity().pubkey_hex
+    env_line = f"SYKE_OWNER_PUBKEYS={owner_pubkey}"
+    next_steps = [
+        "docker compose up -d   (on your server, in deploy/relay, with this line in .env)",
+        "syke setup relay use https://relay.example.com",
+    ]
+    if use_json:
+        click.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "owner_pubkey": owner_pubkey,
+                    "created": created,
+                    "env": env_line,
+                    "guide_url": SELF_HOST_RELAY_GUIDE_URL,
+                    "next_steps": next_steps,
+                },
+                indent=2,
+            )
+        )
+        return
+    # Plain echo: Rich would soft-wrap the 83-char line and break copy-paste.
+    if created:
+        click.echo("Created your Syke owner key.\n")
+    click.echo("Owner pubkey (public, safe to paste anywhere):")
+    click.echo(f"  {owner_pubkey}\n")
+    click.echo("Add this line to your relay's .env:")
+    click.echo(f"  {env_line}\n")
+    click.echo("Next:")
+    for step in next_steps:
+        click.echo(f"  {step}")
+    click.echo(f"Guide: {SELF_HOST_RELAY_GUIDE_URL}")
+
+
+@setup_relay.command("use")
+@click.argument("url")
+@click.option("--viewer", default=None, help="Viewer URL (default: keep current)")
+@click.option(
+    "--public-url",
+    default=None,
+    help="Public pages base URL (default: <relay>/public when leaving the hosted relay)",
+)
+@click.option("--no-check", is_flag=True, help="Save without probing the relay")
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+def setup_relay_use(
+    url: str,
+    viewer: str | None,
+    public_url: str | None,
+    no_check: bool,
+    use_json: bool,
+) -> None:
+    """Point this machine at your relay (https:// or wss://) and check that it accepts you."""
+    from syke.cli_commands.config import normalize_relay_url, require_http_url
+    from syke.net.keys import (
+        NetworkConfig,
+        load_network_config,
+        public_url_after_relay_switch,
+        save_network_config,
+    )
+
+    relay = cast(str, normalize_relay_url(url, "URL"))
+    require_http_url(viewer, "--viewer")
+    require_http_url(public_url, "--public-url")
+
+    cur = load_network_config()
+    updated = NetworkConfig(
+        relay_url=relay,
+        viewer_url=viewer.strip().rstrip("/") if viewer else cur.viewer_url,
+        public_url=(
+            public_url.strip().rstrip("/")
+            if public_url
+            else public_url_after_relay_switch(
+                old_relay=cur.relay_url, new_relay=relay, current_public=cur.public_url
+            )
+        ),
+        backup_relays=cur.backup_relays,
+        lan_peers=cur.lan_peers,
+    )
+    path = save_network_config(updated)
+    payload: dict[str, object] = {
+        "ok": True,
+        "config_path": str(path),
+        "relay_url": updated.relay_url,
+        "viewer_url": updated.viewer_url,
+        "public_url": updated.public_url,
+    }
+    env_relay = os.getenv("SYKE_RELAY_URL", "").strip().rstrip("/")
+    if env_relay and env_relay != relay:
+        payload["warning"] = f"SYKE_RELAY_URL={env_relay} is set and overrides this setting."
+    if not no_check:
+        payload["check"] = _relay_check_payload(relay)
+
+    if use_json:
+        click.echo(json.dumps(payload, indent=2))
+        return
+    console.print(f"[green]✓[/green] Using relay [bold]{updated.relay_url}[/bold]")
+    console.print(f"  Public pages: {updated.public_url}")
+    console.print(f"  Viewer:       {updated.viewer_url}")
+    if payload.get("warning"):
+        console.print(f"  [yellow]note:[/yellow] {payload['warning']}")
+    check = payload.get("check")
+    if isinstance(check, dict):
+        _print_relay_check(check)
+
+
+@setup_relay.command("check")
+@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
+@click.pass_context
+def setup_relay_check(ctx: click.Context, use_json: bool) -> None:
+    """Check the configured relay: reachable, accepts this machine's key, and your owner key."""
+    from syke.net.keys import is_relay_configured, load_network_config
+
+    relay_url = load_network_config().relay_url
+    configured = is_relay_configured()
+    payload: dict[str, object] = {"configured": configured, **_relay_check_payload(relay_url)}
+    if not configured:
+        payload["hint"] = (
+            "No relay chosen yet, so this machine uses the default hosted relay, which only "
+            "accepts its owner's devices. Self-host your own: syke setup relay id"
+        )
+
+    if use_json:
+        click.echo(json.dumps(payload, indent=2))
+    else:
+        state = "" if configured else "  [dim](default, not chosen yet)[/dim]"
+        console.print(f"[bold]Relay[/bold] {relay_url}{state}")
+        _print_relay_check(payload)
+        console.print(f"  Owner key: [dim]{payload.get('owner_pubkey') or '(none yet)'}[/dim]")
+    if not payload.get("ok"):
+        ctx.exit(1)
+
+
+def _attach_setup_subcommands() -> None:
+    from syke.cli_commands.auth import auth
+    from syke.cli_commands.config import config
+    from syke.cli_commands.daemon import daemon
+    from syke.cli_commands.web import web
+
+    setup.add_command(auth, name="auth")
+    setup.add_command(daemon, name="daemon")
+    setup.add_command(config, name="config")
+    setup.add_command(web, name="web")
+
+
+_attach_setup_subcommands()

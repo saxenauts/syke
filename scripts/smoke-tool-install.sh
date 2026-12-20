@@ -61,15 +61,15 @@ echo "[tool-smoke] basic CLI commands"
 "$SYKE_BIN" --version >/dev/null
 "$SYKE_BIN" --help >/dev/null
 "$SYKE_BIN" setup --help >/dev/null
-"$SYKE_BIN" doctor --help >/dev/null
+"$SYKE_BIN" trust doctor --help >/dev/null
 
 echo "[tool-smoke] JSON surfaces"
-"$SYKE_BIN" --user "$USER_ID" auth status --json >"$AUTH_JSON"
+"$SYKE_BIN" --user "$USER_ID" setup auth status --json >"$AUTH_JSON"
 set +e
-"$SYKE_BIN" --user "$USER_ID" doctor --json >"$DOCTOR_JSON"
+"$SYKE_BIN" --user "$USER_ID" trust doctor --json >"$DOCTOR_JSON"
 doctor_exit=$?
 set -e
-"$SYKE_BIN" --user "$USER_ID" status --json >"$STATUS_JSON"
+"$SYKE_BIN" --user "$USER_ID" trust status --json >"$STATUS_JSON"
 "$SYKE_BIN" --user "$USER_ID" setup --json >"$SETUP_JSON"
 
 echo "[tool-smoke] agent setup JSON contract"
@@ -108,12 +108,12 @@ assert status["ok"] is True
 assert setup["ok"] is True
 assert setup["mode"] == "inspect"
 assert setup_agent["status"] in {"needs_runtime", "needs_provider", "complete"}
-assert setup_agent["exit_code"] in {0, 1, 2, 3}
+assert setup_agent["exit_code"] in {0, 1, 2, 3, 4}
 assert setup_agent_exit == setup_agent["exit_code"]
 PY
 
 echo "[tool-smoke] foreground daemon smoke"
-"$SYKE_BIN" --user "$USER_ID" daemon run --interval 60 >"$DAEMON_LOG" 2>&1 &
+"$SYKE_BIN" --user "$USER_ID" setup daemon run --interval 60 >"$DAEMON_LOG" 2>&1 &
 DAEMON_PID=$!
 cleanup() {
   kill "$DAEMON_PID" >/dev/null 2>&1 || true
@@ -122,7 +122,7 @@ cleanup() {
 trap 'cleanup; rm -rf "$TMP_ROOT"' EXIT
 
 for _ in $(seq 1 40); do
-  "$SYKE_BIN" --user "$USER_ID" status --json >"$DAEMON_STATUS_JSON" || true
+  "$SYKE_BIN" --user "$USER_ID" trust status --json >"$DAEMON_STATUS_JSON" || true
   if "$PYTHON_BIN" - "$DAEMON_STATUS_JSON" <<'PY'
 import json
 import sys

@@ -1,0 +1,40 @@
+# Two-minute self-hosted Syke relay: syke-relay behind Caddy with automatic HTTPS.
+#   cp .env.example .env   # fill in 3 values
+#   docker compose up -d
+services:
+  syke-relay:
+    build: .
+    image: syke-relay:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SYKE_DATA_DIR: /data
+      PORT: "3334"
+    volumes:
+      - relay-data:/data
+    expose:
+      - "3334"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      syke-relay:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      SYKE_RELAY_UPSTREAM: syke-relay:3334
+      SYKE_CADDY_ADMIN: localhost:2019
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  relay-data:
+  caddy-data:
+  caddy-config:

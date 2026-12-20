@@ -44,8 +44,8 @@ def resolve_provider(cli_provider: str | None = None) -> ProviderSelection:
     provider_id = cli_provider or os.getenv("SYKE_PROVIDER") or get_default_provider()
     if not provider_id:
         raise RuntimeError(
-            "No provider configured. Run `syke setup`, `syke auth use <provider>`, "
-            "or `syke auth set <provider> ... --use`."
+            "No provider configured. Run `syke setup`, `syke setup auth use <provider>`, "
+            "or `syke setup auth set <provider> ... --use`."
         )
 
     catalog = _catalog_by_id()
@@ -121,7 +121,7 @@ def evaluate_provider_readiness(provider_id: str) -> ProviderReadiness:
             return ProviderReadiness(
                 provider_id,
                 False,
-                f"Run `syke auth login {provider_id}` or use Pi's `/login` flow.",
+                f"Run `syke setup auth login {provider_id}` or use Pi's `/login` flow.",
             )
         if available_models:
             if default_provider == provider_id and default_model and default_model not in models:
@@ -149,7 +149,7 @@ def evaluate_provider_readiness(provider_id: str) -> ProviderReadiness:
         return ProviderReadiness(
             provider_id,
             False,
-            f"No auth configured for {provider_id!r}. Run `syke auth set {provider_id} ... --use`.",
+            f"No auth configured for {provider_id!r}. Run `syke setup auth set {provider_id} ... --use`.",
         )
 
     if not models and not has_request_auth:
@@ -184,6 +184,6 @@ def evaluate_provider_readiness(provider_id: str) -> ProviderReadiness:
     return ProviderReadiness(
         provider_id,
         False,
-        f"No auth configured for {provider_id!r}. Run `syke auth set {provider_id} ... --use` "
-        f"or `syke auth login {provider_id}`.",
+        f"No auth configured for {provider_id!r}. Run `syke setup auth set {provider_id} ... --use` "
+        f"or `syke setup auth login {provider_id}`.",
     )

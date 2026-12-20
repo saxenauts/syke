@@ -39,7 +39,9 @@ def cost(ctx: click.Context, days: int | None, use_json: bool) -> None:
         elif days is not None:
             console.print(f"[dim]No metrics in the last {days} day(s).[/dim]")
         else:
-            console.print("[dim]No metrics recorded yet. Run syke sync or syke ask first.[/dim]")
+            console.print(
+                "[dim]No metrics recorded yet. Run syke memex refresh or syke ask first.[/dim]"
+            )
         return
 
     total_cost = sum(float(run.get("cost_usd", 0) or 0) for run in runs)
@@ -234,8 +236,8 @@ def sync(
                         "selected_sources": list(effective_sources),
                         "next_steps": [
                             "syke memex",
-                            "syke status --json",
-                            "syke web --open",
+                            "syke trust status --json",
+                            "syke setup web --open",
                         ],
                     },
                     indent=2,

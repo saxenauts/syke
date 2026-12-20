@@ -743,7 +743,7 @@ def clear_synthesis_recovery_fence(
 
 
 def _read_recovered_memex(db_path: Path, user_id: str) -> str | None:
-    uri = f"file:{db_path}?mode=ro"
+    uri = f"{db_path.expanduser().resolve().as_uri()}?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version != SCHEMA_VERSION:

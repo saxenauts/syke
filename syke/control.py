@@ -172,11 +172,18 @@ def _write_record(
     record_id: str,
     received_at: str,
     payload: str,
+    space_id: str | None = None,
+    local_only: bool = False,
 ) -> str:
     identifier = _safe_id(record_id, label="record")
+    doc: dict[str, Any] = {"id": identifier, "received_at": received_at, "payload": payload}
+    if space_id and space_id.strip():
+        doc["space_id"] = space_id.strip().lower()
+    if local_only:
+        doc["local_only"] = True
     _write_json_once(
         records_dir(control_dir) / f"{identifier}.json",
-        {"id": identifier, "received_at": received_at, "payload": payload},
+        doc,
     )
     return identifier
 
@@ -186,6 +193,8 @@ def admit_record(
     payload: str,
     *,
     received_at_override: str | None = None,
+    space_id: str | None = None,
+    local_only: bool = False,
 ) -> str:
     """Preserve one exact external record inside the protected inbox."""
     return _write_record(
@@ -193,6 +202,8 @@ def admit_record(
         record_id=_new_record_id(),
         received_at=received_at_override or datetime.now(UTC).isoformat(),
         payload=payload,
+        space_id=space_id,
+        local_only=local_only,
     )
 
 

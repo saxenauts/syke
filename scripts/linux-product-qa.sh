@@ -21,7 +21,7 @@ OUTPUT_DIR=""
 
 usage() {
   cat <<'EOF'
-usage: scripts/linux-product-qa.sh --wheel dist/syke-0.5.7-py3-none-any.whl --provider-state "$HOME/.syke/pi-agent"
+usage: scripts/linux-product-qa.sh --wheel dist/syke-<version>-py3-none-any.whl --provider-state "$HOME/.syke/pi-agent"
 
 optional:
   --user <id>               user id inside the disposable Linux profile
@@ -190,8 +190,8 @@ SYKE_BIN="$TMP_ROOT/venv/bin/syke"
 
 echo "[linux-qa] installed: $("$SYKE_BIN" --version)"
 "$SYKE_BIN" --help >/qa-output/syke-help.txt
-"$SYKE_BIN" --user "$SYKE_QA_USER" auth status --json >/qa-output/auth-before.json
-"$SYKE_BIN" --user "$SYKE_QA_USER" status --json >/qa-output/status-before.json
+"$SYKE_BIN" --user "$SYKE_QA_USER" setup auth status --json >/qa-output/auth-before.json
+"$SYKE_BIN" --user "$SYKE_QA_USER" trust status --json >/qa-output/status-before.json
 
 set +e
 "$SYKE_BIN" --user "$SYKE_QA_USER" setup --agent >/qa-output/setup-no-provider.json </dev/null
@@ -239,7 +239,7 @@ assert "daemon" not in payload, payload
 PY
 
   echo "[linux-qa] provider-backed manual component sync"
-  "$SYKE_BIN" --user "$SYKE_QA_USER" sync --json >/qa-output/sync.json </dev/null
+  "$SYKE_BIN" --user "$SYKE_QA_USER" memex refresh --json >/qa-output/sync.json </dev/null
   python3 - <<'PY'
 import json
 
@@ -259,7 +259,7 @@ else
 fi
 
 echo "[linux-qa] daemon + web"
-"$SYKE_BIN" --user "$SYKE_QA_USER" daemon run --interval 300 \
+"$SYKE_BIN" --user "$SYKE_QA_USER" setup daemon run --interval 300 \
   >/qa-output/daemon.log 2>&1 </dev/null &
 DAEMON_PID=$!
 
@@ -307,16 +307,27 @@ fi
 echo "[linux-qa] browser visualizer"
 "$TMP_ROOT/venv/bin/python" - <<'PY'
 from pathlib import Path
+from urllib.parse import quote
 from playwright.sync_api import sync_playwright
+from syke.daemon.web import read_web_session_token
 
 base = "http://127.0.0.1:8767"
 out = Path("/qa-output")
+session_token = read_web_session_token()
 
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     page = browser.new_page(viewport={"width": 1280, "height": 720})
-    page.goto(base, wait_until="domcontentloaded")
+    if session_token:
+        page.goto(f"{base}/#auth={quote(session_token, safe='')}", wait_until="domcontentloaded")
+        page.wait_for_load_state("networkidle")
+        session_info = page.evaluate("fetch('/api/session').then(r => r.json())")
+        assert session_info.get("authenticated") is True, session_info
+        pages_status = page.evaluate("fetch('/api/pages').then(r => r.status)")
+        assert pages_status == 200, f"expected /api/pages 200 after Linux auth, got {pages_status}"
+    page.goto(f"{base}/#graph", wait_until="domcontentloaded")
     page.wait_for_load_state("networkidle")
+    page.wait_for_selector("#view-graph.active", timeout=10000)
     page.wait_for_selector("text=syke", timeout=10000)
     body = page.locator("body").inner_text(timeout=10000)
     assert "timeline" in body.lower(), body[:1000]
@@ -339,7 +350,7 @@ with sync_playwright() as p:
     browser.close()
 PY
 
-"$SYKE_BIN" --user "$SYKE_QA_USER" status --json >/qa-output/status-after.json
+"$SYKE_BIN" --user "$SYKE_QA_USER" trust status --json >/qa-output/status-after.json
 echo "[linux-qa] passed"
 BASH
 

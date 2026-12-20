@@ -1,0 +1,59 @@
+[Unit]
+Description=Syke Blind Nostr Relay + Blossom Encrypted Blob Locker
+Documentation=https://github.com/saxenauts/syke
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=syke-relay
+Group=syke-public
+UMask=0027
+
+Environment=GOMEMLIMIT=384MiB
+Environment=GOGC=50
+
+ExecStart=/usr/local/bin/syke-relay --config /etc/syke-relay/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=always
+RestartSec=3s
+TimeoutStopSec=15s
+
+MemoryHigh=384M
+MemoryMax=512M
+MemorySwapMax=0
+CPUQuota=100%
+TasksMax=256
+LimitNOFILE=8192
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @raw-io
+
+ReadOnlyPaths=/etc/syke-relay
+ReadWritePaths=/var/lib/syke-relay /var/www/syke-public
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=syke-relay
+
+[Install]
+WantedBy=multi-user.target

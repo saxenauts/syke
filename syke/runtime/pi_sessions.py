@@ -80,8 +80,12 @@ def _transcript_turn(message: dict[str, Any]) -> dict[str, Any] | None:
 
 def _operation_identity(name: str | None, session_id: str) -> tuple[str, str]:
     if name:
-        for kind in ("ask", "synthesis"):
-            prefix = f"syke:{kind}:"
+        for prefix, kind in (
+            ("syke:ask:", "ask"),
+            ("syke:thread:", "ask"),
+            ("syke:synthesis:", "synthesis"),
+            ("syke:worker:", "worker"),
+        ):
             if name.startswith(prefix) and name.removeprefix(prefix):
                 return kind, name.removeprefix(prefix)
     return "session", session_id
@@ -207,6 +211,7 @@ def read_session(path: str | Path, *, include_transcript: bool = False) -> dict[
                     cost_usd += float(cost.get("total") or 0.0)
 
     kind, operation_id = _operation_identity(name, session_id)
+    is_thread = bool(name and name.startswith("syke:thread:") and name.removeprefix("syke:thread:"))
     status = "failed" if error or stop_reason == "error" else "completed"
     if assistant_messages == 0 or stop_reason in {None, "toolUse"}:
         status = "incomplete"
@@ -219,6 +224,7 @@ def read_session(path: str | Path, *, include_transcript: bool = False) -> dict[
         "id": session_id,
         "name": name,
         "kind": kind,
+        "is_thread": is_thread,
         "operation_id": operation_id,
         "path": str(session_path),
         "cwd": cwd,
@@ -277,7 +283,7 @@ def list_syke_sessions_between(
     include_transcript: bool = False,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Read Syke ask/synthesis sessions whose native filenames fall in a time window."""
+    """Read Syke ask/thread/synthesis sessions active within a time window."""
     start_utc = (
         start_at.replace(tzinfo=UTC) if start_at.tzinfo is None else start_at.astimezone(UTC)
     )
@@ -288,18 +294,44 @@ def list_syke_sessions_between(
     sessions: list[dict[str, Any]] = []
     for path in _session_paths(session_dir):
         path_started_at = _session_path_started_at(path)
-        if path_started_at is not None and not (start_utc <= path_started_at <= end_utc):
-            continue
+        predates_window = False
+        if path_started_at is not None:
+            if path_started_at > end_utc:
+                continue
+            if path_started_at < start_utc:
+                try:
+                    mtime_utc = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+                except OSError:
+                    continue
+                if mtime_utc < start_utc:
+                    continue
+                predates_window = True
         try:
             session = read_session(path, include_transcript=include_transcript)
         except OSError:
             continue
-        if path_started_at is None:
-            session_started_at = _timestamp(session.get("started_at"))
-            if session_started_at is None or not (start_utc <= session_started_at <= end_utc):
-                continue
         if session["kind"] not in {"ask", "synthesis"}:
             continue
+        if predates_window:
+            session_started_at = _timestamp(session.get("started_at")) or path_started_at
+            session_completed_at = _timestamp(session.get("completed_at")) or session_started_at
+            if (
+                not session.get("is_thread")
+                or session_started_at is None
+                or session_completed_at is None
+                or not (session_started_at <= end_utc and session_completed_at >= start_utc)
+            ):
+                continue
+        elif path_started_at is None:
+            session_started_at = _timestamp(session.get("started_at"))
+            session_completed_at = _timestamp(session.get("completed_at")) or session_started_at
+            if session_started_at is None:
+                continue
+            if session.get("is_thread") and session_completed_at is not None:
+                if not (session_started_at <= end_utc and session_completed_at >= start_utc):
+                    continue
+            elif not (start_utc <= session_started_at <= end_utc):
+                continue
         sessions.append(session)
         if limit is not None and len(sessions) >= limit:
             break

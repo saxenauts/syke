@@ -1,118 +1,150 @@
-# Syke Setup Guide
+# Syke setup guide
 
-Canonical first-run path for humans and agents.
+Syke is an ambient, always-on harness that learns its own job. Setup comes in two steps. Step 1 runs it on this computer with no account, no server and no relay. Step 2 adds your own encrypted relay so your phone and your other machines can join. This guide covers both, plus Spaces, Pi upgrades and repair, for people and for agents.
 
-Setup has one job: make Syke safe and boring to run on a real user's machine.
-It should show what it found, ask before writing, persist the chosen sources and
-provider, and leave the daemon in a state that `syke status`, `syke doctor`, and
-the local timeline can explain.
+Setup makes Syke safe to run on a real machine. It shows what it found and asks before it writes anything. It saves your chosen sources and provider, and leaves the daemon in a state that `syke trust status`, `syke trust doctor` and the local web UI can explain.
 
-## Human First Run
+## Step 1 — Local: install and run setup
 
 ```bash
-pipx install syke
-syke setup
-syke web --open
-syke memex
-syke ask "What changed this week?"
-```
-
-Alternative install:
-
-```bash
-uv tool install syke
+uv tool install syke    # or: pipx install syke
 syke setup
 ```
 
-`syke setup` is inspect-then-apply: it inspects provider/runtime/sources first,
-shows planned actions, then applies on confirmation.
+For the latest `main` instead of the PyPI release, run `uv tool install git+https://github.com/saxenauts/syke.git`.
 
-The user experience should be:
+Step 1 needs only your own model provider — a subscription login, an API key or a local Ollama or vLLM server. The network layer opens zero sockets until you pair a device or save a page.
 
-1. See what Syke found: provider, runtime, harnesses, and planned writes.
-2. Choose or confirm sources.
-3. Confirm provider/auth.
-4. Let setup start the background service/bootstrap unless intentionally skipped.
-5. On macOS, allow the protected folders Syke should observe when prompted.
-6. Open the timeline and keep working while first synthesis runs.
+`syke setup` inspects first and applies second. It checks the Node and Pi runtime, provider auth and local harnesses, shows the planned actions, and applies them when you confirm.
 
-A healthy first run should end with:
+A healthy first run ends with:
 
-- provider selected and daemon-safe
-- detected sources selected or intentionally skipped
-- `~/.syke/workspace/syke.db` initialized
-- `~/.syke/workspace/MEMEX.md` available
-- adapter markdowns installed under `~/.syke/workspace/adapters/`
-- protected native sessions and final receipts available under
-  `~/.syke/control/{sessions,receipts}/`
-- background service install either confirmed or clearly skipped/explained
-- macOS protected-folder access verified or clearly reported as blocked
-- local timeline available through `syke web`
+- A provider selected and probe-verified under `~/.syke/pi-agent/`.
+- Detected harnesses selected, or skipped on purpose, with adapters written under `~/.syke/workspace/adapters/`.
+- `~/.syke/workspace/syke.db` and `~/.syke/workspace/MEMEX.md` initialized.
+- Native sessions and receipts under `~/.syke/control/{sessions,receipts}/`.
+- The background service running (`launchd` on macOS, user `systemd` on Linux).
+- macOS protected-folder access verified, or reported as blocked.
+- The local web UI reachable at `http://127.0.0.1:8765/`.
 
-## Agent Mode (Non-Interactive)
+## Keep folders local with Spaces
 
-Any terminal agent can install and operate Syke. Native history ingestion is
-limited separately to the sources in [PLATFORMS.md](../PLATFORMS.md).
+Set up Spaces before you pair any device, so the walls exist before anything syncs. A Space maps a folder to a name. A `--local` Space never leaves this machine.
+
+```bash
+syke setup spaces add work ~/work --name "Work" --local
+syke setup spaces list
+syke setup spaces check ~/work/repo
+syke setup spaces remove work
+```
+
+- Spaces live in `~/.syke/spaces.json` (mode `0600`), outside the workspace Syke can write.
+- `--local` (also `--local-only`) means files, records, threads and saved pages under that folder never upload to the relay or sync to paired devices. `syke record --share` refuses them, and remote and untrusted tool sandboxes cannot read them. Pages you already saved under that folder become `local_only` too.
+
+## Your first thread
+
+1. Open the local web UI. On Linux this also unlocks the browser session for pairing and other changes.
+
+	```bash
+	syke setup web --open
+	```
+
+2. In **Ask**, type a question such as "What was I working on yesterday?" The answer streams in. To redirect Syke mid-answer, send another message.
+
+Step 1 ends here. To reach Syke from your phone or another machine, continue with Step 2.
+
+## Step 2 — Self-hosted relay
+
+Your devices talk through a blind relay that sees only ciphertext. The default relay at `https://relay.mysyke.com` accepts only allowlisted keys. It is not an open public relay. To run your own:
+
+1. Print the owner key your relay should allow.
+
+	```bash
+	syke setup relay id
+	```
+
+2. In `deploy/relay/`, set `SYKE_OWNER_PUBKEYS` to that key and start the relay.
+
+	```bash
+	docker compose up -d
+	```
+
+3. Point this machine at the relay, then confirm it answers.
+
+	```bash
+	syke setup relay use https://relay.example.com
+	syke setup relay check
+	```
+
+[`deploy/relay/README.md`](../deploy/relay/README.md) covers Fly.io (`fly.toml`) and a systemd install behind Caddy. `syke setup config set-network` sets the viewer URL (`--viewer`), the public snapshot URL (`--public-url`) and backup relays (`--add-backup-relay`, `--clear-backup-relays`). Both `https://` and `wss://` relay URLs work.
+
+## Pair your devices
+
+In the web UI, click **Pair device**, choose **Phone / tablet**, and scan the QR code with your phone's camera. Confirm that both screens show the same 6-digit code. Add the page to your Home Screen, and your phone can now ask, open your pages and approve the changes Syke proposes.
+
+The **Pair device** modal has three tabs:
+
+1. **Phone / tablet** shows a compact `sp2_` QR code (`https://view.mysyke.com/?p=sp2_...`). On iOS and iPadOS Safari, adding the page to the Home Screen keeps `?p=`, so the installed app pairs on first launch.
+2. **Another Syke** creates an invite for a second computer.
+3. **Other browser** creates a browser-scoped, non-admin pairing link.
+
+Phones, tablets and browsers never receive the owner key. From the CLI:
+
+```bash
+# On the machine that already runs Syke:
+syke peers pair             # invite for another computer
+syke peers pair --browser   # QR code for a phone, tablet or browser
+
+# On the new computer:
+syke setup --agent          # or interactive `syke setup`
+syke peers join <sp2_...>
+```
+
+A second computer receives co-admin authority unless you pass `--no-admin` to `syke peers pair`.
+
+Opening a `https://view.mysyke.com/#page=<id>` link in a desktop browser that is not paired offers a handoff to your local Syke at `http://127.0.0.1:8765/#page=<id>`. An installed phone app checks for a newer verified build and reloads when idle, or shows a `↻` button in the top bar.
+
+## Upgrade Pi and change models from chat
+
+Syke's local Pi runtime (`~/.syke/pi/`) is unpinned above `0.87.1`, so you can upgrade Pi without waiting for a Syke release:
+
+```bash
+syke setup pi status --check            # installed Pi vs npm latest
+syke setup pi upgrade                   # stage, smoke-test, swap
+syke setup pi upgrade --version 1.2.0   # a specific semver >= 0.87.1
+```
+
+You can also ask Syke in chat, in the web UI or on your phone, which models your provider offers. Syke proposes a change as a card. Tap **Approve** and Syke tests the change, keeping it only if the test passes. [Providers and runtime control](PROVIDERS.md) has the details.
+
+## Agent mode
+
+Any terminal agent can install and run Syke. The 9 harnesses Syke reads are listed in [PLATFORMS.md](../PLATFORMS.md), and the installing agent does not have to be one of them.
 
 ```bash
 syke setup --agent
 ```
 
-`--agent` returns JSON with a `status` field and exact `next_steps`:
+`--agent` returns JSON with `status` and exact `next_steps`:
 
-- `needs_runtime` - install Node.js 22.19 or newer, then run the returned command
-- `needs_provider` - choose from `provider_choices`, then run the matching `auth_options` command
-- `complete` - setup finished
-- `failed` - inspect the returned `error`
+- `needs_runtime`: install Node.js 22.19 or newer, then run the returned command.
+- `needs_provider`: present `provider_choices`, then run the matching `auth_options` command.
+- `complete`: setup finished.
+- `failed`: inspect the returned `error`.
 
-Agent mode is for automation. Humans should normally use plain `syke setup`
-because it explains planned writes before applying them.
-
-Agent payload fields that matter for orchestration:
-
-- `status`, `exit_code`, `instructions`, `next_steps`
-- `provider_choices` and `auth_options` when provider setup is required
-- `estimated_minutes`, `total_files`, `estimate_method`, `sources_ingesting`
-- `daemon` (`started` on successful setup)
-- `daemon_persistence`
-- `filesystem_access`
-- `monitor`
-- `onboarding`
-
-Recommended automation flow:
+To automate setup:
 
 1. Run `syke setup --agent` and parse `status`.
-2. Follow the returned `next_steps`; they preserve explicit `--source` flags.
-3. For `needs_provider`, present `provider_choices` and run the selected
-   `auth_options` command. Pi opens the browser or shows a device code. Never
-   request credentials in chat or print them.
-4. Treat background-service failure as setup failure; there is no foreground-only
-   installation mode.
+2. Follow the returned `next_steps`. They keep any `--source` flags you passed.
+3. For `needs_provider`, present `provider_choices` and run the selected `auth_options` command. Pi opens the browser or shows a device code. Never ask for API keys in chat or print them.
+4. On macOS and Linux, treat a background-service failure as a setup failure.
 
-After manual `syke sync`, the JSON payload includes `duration_ms`,
-`session_id`, `session_file`, `num_turns`, `model`, `cost_usd`,
-`memex_updated`, and `next_steps`. The session fields point to Pi's protected
-native record when deeper evidence is needed. Agents should treat that as the
-handoff point: if `status` is `completed`, stop setup work, move on with normal
-user work, and use `syke ask` or the timeline only when useful.
-
-Agent behavior rules:
-
-- Do not rerun setup blindly after `status=complete`.
-- Use `next_steps` as the source of truth.
-- Use `syke status --json` for current state.
-- Use `syke doctor --json` for repair guidance; it exits non-zero when any
-  check fails.
-- Use `syke web` or `/api/health` only for observation; the timeline API is
-  read-only.
-
-If you want a one-command non-interactive bootstrap from this repo, use:
+To bootstrap from a source checkout without prompts:
 
 ```bash
 bash install_syke.sh
 ```
 
-Provider auth can be passed via env for agent runners:
+Automated runners can pass provider auth through the environment:
 
 ```bash
 SYKE_PROVIDER=openai \
@@ -121,260 +153,118 @@ SYKE_MODEL=gpt-5.6-luna \
 bash install_syke.sh
 ```
 
-`install_syke.sh` uses the real setup path: after provider auth is ready, setup
-starts and verifies the background service.
+## First wake
 
-## First Sync And Onboarding
+The first wake stitches your harness history together:
 
-First sync is not just "fetch recent messages." It is a stitching pass:
+1. Detect the selected harness roots and files.
+2. Read event traces in place through the adapter guides.
+3. Build one memory graph across harnesses in `~/.syke/workspace/syke.db`.
+4. Write `~/.syke/workspace/MEMEX.md`.
+5. Keep the native Pi session in `~/.syke/control/sessions/` and write one immutable verdict to `~/.syke/control/receipts/`.
 
-1. Detect the harness roots/files selected for ingestion.
-2. Read available event traces per harness.
-3. Synthesize a coherent cross-harness state.
-4. Commit durable memory to `~/.syke/workspace/syke.db`.
-5. Export current projection to `~/.syke/workspace/MEMEX.md`.
-6. Keep the native Pi session in `~/.syke/control/sessions/` and write one final
-   host verdict to `~/.syke/control/receipts/`.
+The setup receipt lives at `~/.syke/onboarding.json`. Until real wakes land, the web UI's Graph tab shows its state: `MEMEX is bootstrapping`, `MEMEX bootstrap is waiting`, or `No harness history detected yet`.
 
-The setup receipt is written to `~/.syke/onboarding.json` and surfaced by the
-local timeline. It exists so a fresh user does not stare at an empty timeline
-and think setup failed. It is not a separate onboarding page; it renders inside
-the normal timeline view until real cycles start landing.
+## Provider setup
 
-Timeline states:
-
-- **MEMEX is bootstrapping** — setup started background synthesis. The user can
-  keep working and check back later.
-- **MEMEX bootstrap is waiting** — setup is complete, but daemon/sync is not
-  currently running. Run `syke sync` once or `syke daemon start`.
-- **No harness history detected yet** — Syke did not find prior local traces.
-  This is not a failure; future harness activity and records admitted by
-  `syke record` give later synthesis new evidence.
-
-Fresh-machine timing depends mostly on detected source volume. The agent output
-already includes a conservative estimate:
-
-- `estimated_minutes = max(2, total_files // 1500 + 3)`
-
-Observed clean-room runs with near-empty local history:
-
-- first synthesis can finish in under a minute
-
-Heavier histories can take several minutes on first pass. During this window:
-
-- `syke status --json` shows daemon/runtime signals
-- `syke web --open` shows the timeline UI
-- when no events are available yet, the UI shows first-run setup/synthesis
-  state inside the normal timeline view until cycles start landing
-- `syke ask` can still run before MEMEX exists, but answer quality improves as
-  synthesis completes
-
-If provider/model setup is missing, setup should stop at `needs_provider`.
-If someone starts the daemon anyway, the daemon backs off on configuration
-errors instead of writing failed cycles every few seconds.
-
-## Provider Setup
-
-You can let interactive `syke setup` handle provider choice, or configure directly:
+Let interactive `syke setup` guide you, or configure a provider directly:
 
 ```bash
-syke auth set openai --api-key <KEY> --model gpt-5.6-luna --use
-syke auth status
+syke setup auth set openai --api-key <KEY> --model gpt-5.6-luna --use
+syke setup auth login openai-codex --use
+syke setup auth set openrouter --api-key <KEY> --model openai/gpt-5.1-codex --use
+syke setup auth set azure-openai-responses --api-key <KEY> --endpoint <URL> --model gpt-5.4-mini --use
+syke setup auth set localproxy --base-url <URL> --model <MODEL> --use
+syke setup auth status
 ```
 
-Other common examples:
+Syke resolves the provider in this order: `--provider`, then `SYKE_PROVIDER`, then `~/.syke/pi-agent/settings.json` (`defaultProvider`). The first two override one process. The daemon uses the persisted Pi state under `~/.syke/pi-agent/`.
 
-```bash
-syke auth login openai-codex --use
-syke auth set openrouter --api-key <KEY> --model openai/gpt-5.1-codex --use
-syke auth set azure-openai-responses --api-key <KEY> --endpoint <URL> --model gpt-5.4-mini --use
-syke auth set localproxy --base-url <URL> --model <MODEL> --use
-```
+## Source selection
 
-Provider resolution order at runtime:
+- Interactive `syke setup` asks which detected harnesses to read.
+- Automation may pass repeated `--source` flags to `syke setup` or `syke memex refresh`.
+- Selections persist at `~/.syke/source_selection.json`.
+- With no selection file, Syke reads every detected source. If the file is corrupt or names an unknown source, Syke reads none.
 
-1. `--provider`
-2. `SYKE_PROVIDER`
-3. `~/.syke/pi-agent/settings.json` (`defaultProvider`)
+## What setup writes
 
-Important: `--provider` and `SYKE_PROVIDER` are per-process overrides. The
-daemon-safe provider is the persisted Pi state written by `syke setup`,
-`syke auth set ... --use`, `syke auth login ... --use`, or `syke auth use`.
+Under `~/.syke/`:
 
-## Source Selection Contract
+- `workspace/{syke.db,MEMEX.md,OPERATING.md,adapters/,skills/,memex/spaces/,spaces/}`
+- `control/{threads.sqlite,sessions/,receipts/,records/,recovery/,prompts/,runtime/}`
+- `pi-agent/{auth.json,settings.json,models.json}` (host-managed, mode `0600`)
+- `network/{config.json,keys/,devices.json,pins.json,outbox.sqlite,peer_state.sqlite}` (mode `0700` or `0600`, denied in sandboxes)
+- `mesh/peers/` (read-only peer note snapshots)
+- `pi/` and `bin/` (managed Pi `>= 0.87.1` and stable launchers)
+- `config.toml`, `spaces.json`, `source_selection.json`, `onboarding.json`
 
-Source selection is persisted and reused across setup/sync/daemon flows.
-
-- Interactive `syke setup` prompts for detected sources.
-- Automation can pass repeated `--source` values to `syke setup`.
-- `syke sync` accepts repeated `--source` values for the same persisted selection flow.
-- Selections are stored at `~/.syke/source_selection.json`.
-- If no selection exists yet, runtime behavior is unrestricted (`None` selection).
-- If the persisted file is corrupt or names an unknown source, Syke fails closed
-  to an empty selection instead of broadening access.
-
-Notes:
-
-- During setup, explicit `--source` values must be detected in that run or setup exits with a usage error.
-- The `--source` option is intentionally hidden from `--help` output but is part of the supported setup/sync automation contract.
-
-## What Setup Writes
-
-Primary runtime artifacts are under `~/.syke/`:
-
-- `workspace/syke.db`
-- `workspace/MEMEX.md`
-- `workspace/adapters/{source}.md`
-- `workspace/artifacts/`
-- `workspace/harness/`
-- `workspace/scratch/`
-- `control/runtime/tmp/`
-- `pi-agent/{auth.json,settings.json,models.json}` (host-managed)
-- `control/sessions/`
-- `control/receipts/`
-- `control/records/`
-- `control/tokenizers/`
-- `control/recovery/`
-- `source_selection.json`
-- `onboarding.json`
-
-The Pi controller may persist learned artifacts under `workspace/` and
-operational files under `control/runtime/`. It can inspect but cannot modify
-protected sessions, receipts, records, or recovery state under `control/`.
-
-Daemon/system artifacts:
+Outside `~/.syke/`:
 
 - `~/.config/syke/daemon.log`
-- `~/Library/LaunchAgents/com.syke.daemon.plist` (macOS launchd installs)
-- `~/.config/systemd/user/syke-daemon.service` (Linux systemd user installs)
+- `~/Library/LaunchAgents/com.syke.daemon.plist` (macOS `launchd`)
+- `~/.config/systemd/user/syke-daemon.service` (Linux user `systemd`)
 
-## Upgrading From A Pre-v3 Database
+## Upgrade from a pre-v3 database
 
-This pre-1.0 release does not migrate databases or workspace layouts from
-`0.5.10` and earlier. Back up the old installation root and let setup create the
-current schema-v3 layout:
+Schema v3 does not migrate databases from `0.5.10` and earlier. Back up `~/.syke` and let `syke setup` create a clean layout:
 
 ```bash
-syke daemon stop
+syke setup daemon stop
 mv ~/.syke ~/.syke.pre-v3-backup
-# upgrade Syke using the same installer that originally installed it
 syke setup
 ```
 
-There is no automatic import from that backup. Keep it if historical state
-matters; do not copy its database or control files into the new layout.
-
-## Verify After Setup
+## Verify and repair
 
 ```bash
-syke status
-syke auth status
-syke daemon status
-syke doctor
+syke trust status                 # provider, sources, daemon and IPC
+syke setup auth status            # resolved provider, model, auth and endpoint
+syke setup daemon status          # process, service, IPC and warm pools
+syke setup daemon restart         # restart the daemon and web UI
+syke setup pi status --check      # managed Pi version and npm latest
+syke setup relay check            # relay reachability
+syke setup harnesses --fix        # install or repair adapters, SKILL.md and hooks
+syke trust doctor                 # full health check (interactive macOS rechecks folder access)
+syke trust doctor --fix --skills  # audit and repair agent skills and harness hooks
 ```
 
-What to look for:
+## Background service by OS
 
-- `syke status` should show the selected provider, source selection, daemon
-  process state, and daemon IPC state.
-- `syke auth status` should show where provider/model/auth values came from.
-- `syke daemon status` should distinguish process, launchd/systemd registration,
-  IPC reachability, and warm runtime binding.
-- `syke daemon logs` should show explicit UTC timestamps on daemon-owned log lines.
-- `syke doctor` should explain actionable failures instead of hiding them behind
-  a generic unhealthy state.
-- On macOS, interactive `syke doctor` rechecks protected-folder access through
-  the background Syke process. `syke doctor --json` reports the last stored
-  result without opening a system prompt.
+| Platform | Background service | Local web UI (`127.0.0.1:8765`) |
+|---|---|---|
+| macOS | `launchd` LaunchAgent (`RunAtLoad`, `KeepAlive`). | Serves Ask, Pages, Graph, approval cards and Pair device on loopback. |
+| Linux | User `systemd` unit (`Restart=always`). Run `loginctl enable-linger <user>` to keep it running after logout and across boots. | Read-only views open directly. Changes and pairing need the session unlock from `syke setup web --open`, which sets an HttpOnly loopback cookie through `#auth=<session-token>`. |
+| Windows (experimental) | WSL2 with systemd is recommended. On native Windows, run the daemon in the foreground with `syke setup daemon run`. | Available while the daemon runs. |
 
-## Background Service Behavior
+## Permissions and sandbox
 
-Syke presents one background-service contract. The platform manager differs,
-but the public state machine is the same: `stopped`, `registered`, `running`,
-or `stale`.
+Model-invoked tools run inside the strongest sandbox each OS offers.
 
-On macOS, the manager is launchd. On Linux, the manager is a user systemd
-service. On other systems, run the service manually with `syke daemon run`.
+- **macOS (`seatbelt`).** A deny-default `/usr/bin/sandbox-exec` profile wraps tool workers and shell commands. Pi's host process stays outside it, so it can use provider credentials and write native sessions. Ordinary `$HOME` folders are readable. Writes go only to `workspace/` and `control/runtime/`, or `control/runtime/tmp/` during asks. Tools cannot write `control/{sessions,receipts,records,recovery}` and cannot delete or rename `syke.db`, `-wal` or `-shm`.
+- **macOS protected folders.** Desktop, Documents and Downloads need your consent. Setup runs a one-shot `launchd` probe with the exact installed launcher, Python and Node binaries, and Seatbelt profile, so macOS prompts once and Syke verifies access right away. To allow a blocked folder later, use **System Settings > Privacy & Security > Files & Folders**, then run interactive `syke trust doctor`.
+- **Linux (`bwrap`, with `restricted_js` fallback).** When Bubblewrap is installed and user namespaces are allowed, tools run in isolated mount, PID and IPC namespaces, with network removed on network-denied runs. Credential directories are masked with empty `tmpfs` and credential files with `/dev/null`. If `bwrap` or user namespaces are unavailable, as in some containers and AppArmor policies, Syke falls back to `restricted_js`.
+- **Windows and fallback (`restricted_js`).** A fail-closed Node.js file-tool sandbox. Shell execution is off. Realpath checks block symlinks, NTFS alternate data streams and device paths, and writes stay inside authorized workspace and runtime roots.
 
-macOS persistence contract:
-
-- launchd plist uses `RunAtLoad`
-- launchd plist uses `KeepAlive`
-- launchd restarts Syke if the daemon exits unexpectedly
-- the daemon process also serves the local timeline UI while running
-
-Linux persistence contract:
-
-- user systemd unit starts the daemon with `Restart=always`
-- the daemon process also serves the local timeline UI while running
-- boot-time persistence requires user linger (`loginctl enable-linger <user>`)
-
-Other non-macOS contract:
-
-- `syke daemon run` is the supported foreground path
-- no timeline-server guarantee is claimed unless a daemon process is actually running
-
-The daemon is intentionally conservative:
-
-- start should not report success unless the runtime is actually reachable
-- stop should report incomplete shutdown if the process survives
-- self-update should abort if the running daemon cannot be stopped safely
-- daemon health treats runtime reachability as critical
-- configuration failures should back off instead of hot-looping
-
-## macOS Permissions And Sandbox
-
-On macOS, Syke uses `sandbox-exec` around each model-invoked tool process. Pi's
-host process remains outside that sandbox so it can use provider credentials
-and write its native session. Pi's built-in tools and untrusted extensions are
-disabled.
-
-- the current user's full `$HOME`, installed Syke code, and protected
-  `control/` state are readable
-- ordinary computer files are read-only
-- only the Syke workspace and `control/runtime/` are writable
-- protected sessions, receipts, records, signals, and recovery state are
-  explicitly non-writable
-- outbound network is allowed for provider calls
-
-This is separate from macOS privacy permission. Normal folders under `$HOME`
-work without an extra step, but Desktop, Documents, and Downloads require user
-consent. During setup—or when `syke daemon start` enables background operation
-later—Syke starts a temporary one-shot launchd job through the same installed
-launcher, Python runtime, Node runtime, and Seatbelt profile used by background
-work. That job tries to list each protected folder so macOS can ask for access
-and Syke can verify the answer immediately.
-
-The check stores only each folder's granted, denied, or missing status plus the
-Python and Node runtime identities. It does not store filenames or file content.
-The one-shot job exits after the check; the normal Syke daemon remains the only
-persistent background process.
-
-If access is denied, setup still completes because ordinary home folders remain
-usable. Enable the folder later in System Settings > Privacy & Security > Files
-& Folders, then run `syke doctor` in a terminal. A runtime replacement makes the
-stored result stale, so doctor rechecks it. No Apple Developer account or Syke
-app bundle is required for this installation-local consent flow.
-
-Linux does not yet have an equivalent model-tool sandbox guarantee in this
-release. Setup reports that OS read-only enforcement is unavailable instead of
-claiming the macOS boundary is active.
+Every backend denies credentials (`~/.syke/pi-agent`, `~/.syke/network`, `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud and package-manager tokens, and the credential files of Claude, Codex, Pi and OpenCode), `.env*` files, the privileged daemon socket, the web UI port, and `local_only` Space folders on remote and untrusted runs. [Architecture](ARCHITECTURE.md#sandbox-boundary) lists every path.
 
 ## Troubleshooting
 
-- `needs_runtime` from `syke setup --agent`: install Node.js 22.19 or newer.
-- Provider/auth failures: run `syke auth status` then `syke doctor`.
-- Empty/old memex: run `syke sync`, then `syke memex`.
-- Protected macOS folder reported as blocked: enable it under System Settings >
-  Privacy & Security > Files & Folders, then run interactive `syke doctor`.
-- `syke ask --json` exits non-zero: read the structured `error` field. Do not
-  treat a backend/runtime error as an answer.
-- Daemon running but ask path feels stale: run `syke daemon status` and compare
-  the warm runtime provider/model with `syke auth status`.
+- **`needs_runtime` from `syke setup --agent`.** Install Node.js 22.19 or newer, with Zstandard support, and rerun.
+- **Provider or auth failures.** Run `syke setup auth status`, then `syke trust doctor`.
+- **Relay rejects uploads or pairing (`403`, `restricted`).** Confirm your key is allowlisted on the relay with `syke setup relay id`, or run your own relay and point Syke at it with `syke setup relay use <url>`.
+- **Linux web UI asks for session authentication.** Run `syke setup web --open`.
+- **Stale skills or hooks in Antigravity, Claude Code or Codex.** Run `syke setup harnesses --fix` or `syke trust doctor --fix --skills`.
+- **Empty or old MEMEX.** Run `syke memex refresh`, then `syke memex`.
+- **macOS folder reported as blocked.** Allow it under **System Settings > Privacy & Security > Files & Folders**, then run interactive `syke trust doctor`.
+- **Warm runtime out of date after a config or Pi change.** Run `syke setup daemon restart`, then check `syke setup daemon status`.
 
-## Related Docs
+## Related docs
 
 - [README](../README.md)
-- [Providers](PROVIDERS.md)
-- [Config Reference](CONFIG_REFERENCE.md)
+- [Providers and runtime control](PROVIDERS.md)
+- [Config reference](CONFIG_REFERENCE.md)
 - [Architecture](ARCHITECTURE.md)
+- [Wire protocol (`syke.protocol.v2`)](PROTOCOL.md)
+- [Platform support](../PLATFORMS.md)
+- [Roadmap](ROADMAP.md)

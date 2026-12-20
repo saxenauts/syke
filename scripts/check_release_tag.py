@@ -8,6 +8,23 @@ import tomllib
 from pathlib import Path
 
 
+def _extract_frontmatter_version(path: Path) -> str | None:
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None
+    frontmatter = "\n".join(lines[1:end_idx])
+    match = re.search(r"(?m)^version:\s*[\"']?([^\"'\s#]+)[\"']?\s*$", frontmatter)
+    return match.group(1) if match else None
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: check_release_tag.py vX.Y.Z", file=sys.stderr)
@@ -31,12 +48,27 @@ def main() -> int:
         return 1
     package_version = match.group(1)
 
-    if version != project_version or version != package_version:
-        print(
-            "release tag/version mismatch: "
-            f"tag={version}, pyproject={project_version}, package={package_version}",
-            file=sys.stderr,
-        )
+    skill_versions: dict[str, str] = {}
+    for rel_path in ("SKILL.md", "syke/distribution/SKILL.md"):
+        skill_ver = _extract_frontmatter_version(repo_root / rel_path)
+        if skill_ver is None:
+            print(f"failed to find frontmatter version in {rel_path}", file=sys.stderr)
+            return 1
+        skill_versions[rel_path] = skill_ver
+
+    mismatches = [
+        f"{rel_path}={skill_ver}"
+        for rel_path, skill_ver in skill_versions.items()
+        if skill_ver != project_version
+    ]
+    if version != project_version or version != package_version or mismatches:
+        details = [
+            f"tag={version}",
+            f"pyproject={project_version}",
+            f"package={package_version}",
+            *(f"{k}={v}" for k, v in skill_versions.items()),
+        ]
+        print(f"release tag/version mismatch: {', '.join(details)}", file=sys.stderr)
         return 1
 
     print(f"release tag matches project version: {tag}")

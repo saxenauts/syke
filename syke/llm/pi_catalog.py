@@ -4,18 +4,67 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
+from pathlib import Path
 
 from syke.config_file import THINKING_LEVELS
 from syke.llm import pi_install as _pi_install
-from syke.pi_state import build_pi_agent_env, get_default_model, load_pi_auth
-from syke.runtime.child_env import build_child_process_env
+from syke.pi_state import (
+    build_pi_agent_env,
+    get_default_model,
+    get_pi_agent_dir,
+    load_pi_auth,
+)
+from syke.runtime.child_env import PROVIDER_HOST_ENV_ALLOWLIST, build_child_process_env
 
 logger = logging.getLogger("syke.llm.pi_client")
 
 _PI_THINKING_LEVELS = frozenset(THINKING_LEVELS)
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE_KEY: tuple[object, ...] | None = None
+_CATALOG_CACHE_VALUE: tuple[PiProviderCatalogEntry, ...] | None = None
+_PROVIDER_ENV_KEYS: tuple[str, ...] = tuple(
+    sorted({key for keys in PROVIDER_HOST_ENV_ALLOWLIST.values() for key in keys})
+)
+
+
+def invalidate_pi_catalog_cache() -> None:
+    """Clear the in-process Pi model catalog cache."""
+    global _CATALOG_CACHE_KEY, _CATALOG_CACHE_VALUE
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE_KEY = None
+        _CATALOG_CACHE_VALUE = None
+
+
+clear_pi_catalog_cache = invalidate_pi_catalog_cache
+
+
+def _stat_fingerprint(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _pi_catalog_cache_key() -> tuple[object, ...]:
+    agent_dir = get_pi_agent_dir()
+    pkg_root = _pi_install.PI_PACKAGE_ROOT
+    env_presence = tuple((key, bool(os.environ.get(key))) for key in _PROVIDER_ENV_KEYS)
+    return (
+        str(pkg_root),
+        str(_pi_install.PI_LOCAL_PREFIX),
+        str(agent_dir),
+        _stat_fingerprint(agent_dir / "models-store.json"),
+        _stat_fingerprint(agent_dir / "models.json"),
+        _stat_fingerprint(agent_dir / "auth.json"),
+        _stat_fingerprint(pkg_root / "package.json"),
+        env_presence,
+    )
 
 
 @dataclass(frozen=True)
@@ -33,6 +82,7 @@ class PiProviderCatalogEntry:
     oauth: bool
     oauth_name: str | None = None
     requires_base_url: bool = False
+    base_url: str | None = None
 
 
 def _get_active_provider_spec():
@@ -160,8 +210,14 @@ def _prepare_host_oauth_for_runtime(provider: str | None) -> None:
 
 
 def _load_pi_catalog() -> tuple[PiProviderCatalogEntry, ...]:
+    global _CATALOG_CACHE_KEY, _CATALOG_CACHE_VALUE
     if not _pi_install.PI_PACKAGE_ROOT.exists():
         return ()
+
+    cache_key = _pi_catalog_cache_key()
+    with _CATALOG_CACHE_LOCK:
+        if _CATALOG_CACHE_KEY == cache_key and _CATALOG_CACHE_VALUE is not None:
+            return _CATALOG_CACHE_VALUE
 
     script = """
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -202,7 +258,10 @@ const payload = Array.from(grouped.entries())
       defaultModel,
       oauth: Boolean(oauth),
       oauthName: oauth?.name ?? null,
-      requiresBaseUrl: providerModels.some((model) => !String(model.baseUrl ?? "").trim())
+      requiresBaseUrl: providerModels.some((model) => !String(model.baseUrl ?? "").trim()),
+      baseUrl: (
+        providerModels.find((model) => String(model.baseUrl ?? "").trim())?.baseUrl ?? null
+      )
     };
   });
 process.stdout.write(JSON.stringify(payload));
@@ -252,9 +311,17 @@ process.stdout.write(JSON.stringify(payload));
                 if isinstance(item.get("oauthName"), str)
                 else None,
                 requires_base_url=bool(item.get("requiresBaseUrl")),
+                base_url=item.get("baseUrl").strip()
+                if isinstance(item.get("baseUrl"), str) and item.get("baseUrl").strip()
+                else None,
             )
         )
-    return tuple(entries)
+    entries_tuple = tuple(entries)
+    if entries_tuple:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE_KEY = cache_key
+            _CATALOG_CACHE_VALUE = entries_tuple
+    return entries_tuple
 
 
 def get_pi_provider_catalog() -> tuple[PiProviderCatalogEntry, ...]:

@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none';" />
+<meta name="referrer" content="no-referrer" />
+<title>Syke Isolated Sandbox</title>
+<style>
+  :root {
+    --bg-primary: #050A14;
+    --bg-secondary: #0B1221;
+    --text-secondary: #94A3B8;
+    --border-soft: rgba(255, 255, 255, 0.10);
+    --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+  }
+  body.sandbox-blocked {
+    background: var(--bg-primary);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    box-sizing: border-box;
+  }
+  .sandbox-notice {
+    margin: 0;
+    max-width: 460px;
+    padding: 16px 18px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-soft);
+    border-radius: 10px;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+</style>
+</head>
+<body>
+<p class="sandbox-notice" id="sandboxNotice" hidden>This frame only renders inside a Syke sandbox.</p>
+<noscript><p class="sandbox-notice">This frame only renders inside a Syke sandbox.</p></noscript>
+<script>
+(function () {
+  var rendered = false;
+  var NONCE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+  var expectedNonce = "";
+  try {
+    expectedNonce = new URLSearchParams(window.location.search).get("n") || "";
+  } catch (_) {}
+
+  function showBlockedNotice() {
+    try {
+      if (document.body) document.body.className = "sandbox-blocked";
+      var notice = document.getElementById("sandboxNotice");
+      if (notice) {
+        notice.textContent = "This frame only renders inside a Syke sandbox.";
+        notice.hidden = false;
+      }
+    } catch (_) {}
+  }
+
+  function hasOpaqueSandboxStorageBlock() {
+    try {
+      var storage = window.localStorage;
+      void storage.length;
+      return false;
+    } catch (err) {
+      return Boolean(err && err.name === "SecurityError");
+    }
+  }
+
+  function isValidSandboxContext() {
+    try {
+      var isNullOrigin = window.origin === "null";
+      var isFramed = window !== window.top && window.parent !== window;
+      var hasValidNonce =
+        typeof expectedNonce === "string" &&
+        expectedNonce.length >= 16 &&
+        NONCE_RE.test(expectedNonce);
+      return isNullOrigin && isFramed && hasValidNonce && hasOpaqueSandboxStorageBlock();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Fail closed immediately when opened top-level, same-origin, or without a valid nonce.
+  if (!isValidSandboxContext()) {
+    showBlockedNotice();
+    return;
+  }
+
+  var STRICT_CSP_META = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'wasm-unsafe-eval\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src \'none\'; form-action \'none\'; base-uri \'none\';">';
+
+  function enforceCsp(html) {
+    var cleaned = html.replace(/<meta[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "");
+    var doctype = "";
+    cleaned = cleaned.replace(/^\s*(<!DOCTYPE\b[^>]*>)/i, function (_m, dt) {
+      doctype = dt + "\n";
+      return "";
+    });
+    // Always inject CSP unconditionally before any page content (defeats <!-- <head> --> bypasses).
+    return doctype + STRICT_CSP_META + "\n" + cleaned;
+  }
+
+  window.addEventListener("message", function (event) {
+    if (rendered) return;
+    if (!isValidSandboxContext()) return;
+    if (event.source !== window.parent) return;
+    var data = event.data;
+    if (!data || data.type !== "syke-render" || typeof data.html !== "string") return;
+    if (typeof data.nonce !== "string" || data.nonce !== expectedNonce) return;
+    rendered = true;
+    document.open();
+    document.write(enforceCsp(data.html));
+    document.close();
+  });
+
+  try {
+    window.parent.postMessage({ type: "syke-sandbox-ready", nonce: expectedNonce }, "*");
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>

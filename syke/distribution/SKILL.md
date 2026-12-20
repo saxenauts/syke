@@ -1,6 +1,13 @@
 ---
 name: syke
-description: "Local-first cross-harness memory for agents. Syke observes activity across supported harnesses, keeps a current memex in context, and gives agents `syke ask`, `syke memex`, and `syke record` for continuity across sessions."
+description: >-
+  Syke is the continuous agent on this person's machines: it reads what their AI agents do,
+  keeps a current picture of their work, and reaches their other paired machines over an
+  encrypted relay (macOS, Linux; Windows experimental / WSL2). Use when starting work that
+  depends on prior sessions, decisions, or another paired machine; when recalling context via
+  `syke memex` or `syke ask` (`--on <peer>`); when persisting milestones via `syke record`; or
+  when saving a user-requested HTML page via `syke page save`. Never auto-run `syke share`
+  without explicit user instruction and confirmation.
 version: 0.6.3
 author: saxenauts
 license: AGPL-3.0-only
@@ -12,92 +19,48 @@ metadata:
   requires:
     bins: ["syke"]
   install:
-    - id: pipx
-      kind: pipx
+    - id: uv
+      kind: uv
       package: syke
       bins: ["syke"]
-      label: "Install Syke (pipx)"
+      label: "Install Syke (uv)"
 ---
 
 # Syke
 
-Read the user's memex before doing anything else. It is the current map of what is active, what changed, and where deeper evidence lives.
+Syke is the continuous agent on this person's machines. It reads what their AI agents do, keeps a current picture of their work in `MEMEX.md` and a local `syke.db`, and learns from its own runs. Each machine keeps its own memory; paired machines are never merged. Reach Syke through its CLI. Never SSH into a paired machine or query its SQLite directly.
 
-Canonical memex path: `~/.syke/workspace/MEMEX.md`
+## Instant discovery (offline)
 
-## When to Use
+- `syke --json`: orientation card with this machine, paired peers and liveness, saved pages, health, safety tiers, and `next_actions`.
+- `syke --search "<intent>" --json`: find a command or workflow by intent.
+- `syke <cmd> --schema`: live JSON Schema with current peer names (for example `syke ask --schema`).
 
-- **`syke ask`**: deeper timeline and evidence-backed queries
-- **`syke memex`**: fastest read of the current memex
-- **`syke record`**: send an external observation to a later synthesis
-- **`syke status`**: quick operational snapshot
-- **`syke doctor`**: deeper diagnostic when setup or runtime looks wrong
+## The 8 verbs
 
-## Quick Reference
+| Verb | Everyday use |
+|------|--------------|
+| `syke memex` | Read `~/.syke/workspace/MEMEX.md` (`--peer <name>`, `refresh`, `timeline`, `trends`). |
+| `syke ask "<q>"` | Ask Syke from its memory locally (`--thinking <level>`, default `high`), or `--on <peer\|auto>` over the encrypted relay (no SSH; `--jobs` / `--job <id>` if the peer is asleep). |
+| `syke record "<note>"` | Save a milestone or decision locally (`--space <id>`, `--json`; `--share` notifies peers now, refused inside `local_only` Spaces; pipe stdin for shell-safe text). |
+| `syke page save <file.html>` | Bundle and encrypt an HTML page in place. Returns key-free local `http://127.0.0.1:8765/#page=<id>` and remote `https://view.mysyke.com/#page=<id>` links, or local-only inside `--local` Spaces. Also `list`, `open`, `remove`. |
+| `syke peers` | List paired devices, `inspect <peer>`, `notes` (peer summaries), `ping`, `sync`, `pair`/`join`/`revoke`. |
+| `syke share <file.html>` | **HUMAN-GATED.** External friend link or `--public` snapshot (`audit`, `revoke`). |
+| `syke trust` | Boundary audit, `doctor --fix`, `status`, `cost`, `search`, `panic` (human-only). |
+| `syke setup` | Onboarding (`--agent`), `auth`, `pi` (`status [--check]`, `upgrade [--version latest]`), `relay` (`id`, `use <url>`, `check`), `daemon` (`restart`), `web`, `spaces` (`list`/`add [--local]`/`remove`/`check`), `config`, `harnesses --fix`, `update`. |
 
-| Command | Use | Exit 0 | Exit 1 |
-|---------|-----|--------|--------|
-| `syke ask "question"` | Deep memory query | Answer on stdout | Error on stderr, stdout empty |
-| `syke memex` | Current memex | Memex on stdout | Error message |
-| `syke record "text"` | Send observation | Admission confirmation | Error message |
-| `syke status` | Runtime snapshot | Status on stdout | Error message |
-| `syke doctor` | Health check | All OK | Issues found |
+## Connect a New Machine
 
-For long or shell-sensitive records, pipe stdin:
+1. **Machine A (existing Syke):** run `syke peers pair`, or open `http://127.0.0.1:8765` and click **Pair device** for a phone or browser QR.
+2. **Machine B (new machine):** run `syke setup --agent`, then `syke peers join <invite>`.
+3. Confirm the matching 6-digit safety code on both screens. No SSH is involved, and each machine keeps its own `syke.db`.
 
-```bash
-printf '%s\n' 'Decision: keep $(literal) and `quoted` chars.' | syke record
-```
+To switch to a self-hosted relay, run `syke setup relay use <url>`, then `syke setup relay check`.
 
-## Procedure
+## Safety and execution rules
 
-1. Read the memex already in context or call `syke memex`.
-   If you need the file directly, start with `~/.syke/workspace/MEMEX.md`.
-2. Use `syke ask` when the memex is not enough.
-3. Use `syke record` after useful work so ordinary synthesis can consider it.
-4. Use `syke status` for a quick state check.
-5. Use `syke doctor` when setup or runtime looks wrong.
-
-## Pitfalls
-
-- If `syke ask` fails, do not treat stderr as the answer. Fall back to `syke memex`.
-- Thinking, progress, and tool notices streamed while `syke ask` runs are interim output, not the answer.
-- If your command runner yields a still-running session or process ID, retain that exact ID and poll or resume it until the child command exits. Completion of an outer orchestration cell, or a fixed yield such as 30 seconds, does not mean `syke ask` completed.
-- Interpret the result only after the process exits: exit 0 means the final stdout contains the answer; a nonzero exit means failure. `syke ask --json` suppresses progress ambiguity, but it still requires waiting for process completion.
-- If external tool infrastructure kills `syke ask`, say that the ask was incomplete and use `syke memex` as a degraded fallback, not as a replacement for the deeper answer.
-- Some sandboxes can read the memex but cannot open the live store. In those cases, use `syke memex` or the injected memex there, and run `syke ask` from a trusted host shell if needed.
-- If the memex is empty, Syke may not be set up yet or synthesis may not have produced a useful memex.
-- `syke record` does not directly create a memory or force a synthesis. It admits another external record for the next ordinary synthesis cycle.
-- The background loop can lag behind the newest event. `syke ask` can still search the underlying timeline.
-
-## Verification
-
-- After `syke ask`, check the exit code. Exit 0 means answer on stdout. Exit 1 means failure on stderr.
-- After `syke record`, exit 0 means the record was admitted to protected history. It does not mean synthesis turned it into memory.
-- After setup, `syke doctor` confirms health.
-
-## Setup & Onboarding
-
-If Syke is unavailable, install it with `pipx install syke` or
-`uv tool install syke`. Syke requires Python 3.12+ and Node.js 22.19 or newer.
-
-- Humans run `syke setup` and follow the interactive prompts.
-- Agents run `syke setup --agent`, parse its JSON, and follow the returned
-  `status` and `next_steps` instead of inventing a setup sequence.
-- For `needs_provider`, present `provider_choices` and run the selected
-  `auth_options` command. Pi opens the browser or shows a device code.
-  Never request credentials in chat or print them.
-- For `complete`, stop setup work. Do not loop on setup.
-- Setup is complete only when the background service is running.
-- Verify the result with `syke doctor`.
-
-## Provider Commands
-
-| Command | What It Does |
-|---------|-------------|
-| `syke auth status` | Show selected provider, auth source, model, and endpoint |
-| `syke auth use <name>` | Switch active provider |
-| `syke auth set <name> --api-key <KEY> --use` | Store credentials and make this the active provider |
-| `syke config show` | Show effective config |
-
-Provider resolution: CLI `--provider` flag > `SYKE_PROVIDER` env > Pi `defaultProvider` in `~/.syke/pi-agent/settings.json`.
+- **NEVER run `syke share` (friend links or `--public`) without explicit user instruction and confirmation.** Never pass `--direct-key`, `--yes`, or `--approve` to bypass human gates.
+- Never put credentials, `.env` files, or private keys into `syke record`. Respect `local_only` Spaces (`syke setup spaces check`). Never `--share` or export `local_only` content to peers or relays.
+- **Waiting for `syke ask`:** Thinking, progress, and tool notices streamed while `syke ask` runs are interim output, not the answer. If your command runner yields a still-running session or process ID, retain that exact ID and poll or resume it until the child command exits. `syke ask --json` removes progress output, but still requires waiting for process completion.
+- If `syke ask --on <peer>` exits `20` (`queued`), the peer is asleep. Do NOT fall back to SSH. Check `syke peers notes` or resume later with `syke ask --job <id>`.
+- **Setup and repair:** Run `syke setup --agent` on a fresh machine, `syke setup harnesses --fix` to sync skills and hooks, and `syke trust doctor --fix --json` when anything looks broken.

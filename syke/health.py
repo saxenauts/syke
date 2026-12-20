@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from syke.config import user_control_dir
-from syke.control import list_receipts, receipt_rollup
+from syke.control import list_receipts, pending_records, receipt_rollup
 
 
 def _hours_ago(iso_timestamp: str | None) -> float | None:
@@ -50,9 +50,20 @@ def _assess_staleness(hours: float | None) -> str:
         return "healthy"
     if hours < 24:
         return "ok"
-    if hours < 48:
-        return "stale"
-    return "dead"
+    return "stale"
+
+
+def _has_stale_pending_records(user_id: str, *, threshold_hours: float = 24.0) -> bool:
+    try:
+        pending = pending_records(user_control_dir(user_id))
+    except Exception:
+        return False
+    for rec in pending:
+        raw_ts = rec.get("received_at")
+        age = _hours_ago(raw_ts if isinstance(raw_ts, str) else None)
+        if age is not None and age >= threshold_hours:
+            return True
+    return False
 
 
 def memory_health(db, user_id: str) -> dict:
@@ -221,16 +232,14 @@ def signals(db, user_id: str) -> list[dict]:
 
     result = []
 
-    memex = db.get_memex(user_id)
-    if memex:
-        memex_hours = _hours_ago(memex.get("updated_at") or memex.get("created_at"))
-        if memex_hours and memex_hours > 24:
-            result.append(
-                {
-                    "type": "stale_memex",
-                    "detail": f"memex last updated {_human_ago(memex_hours)}",
-                }
-            )
+    mx = memex_health(db, user_id)
+    if mx.get("exists") and mx.get("assessment") == "stale":
+        result.append(
+            {
+                "type": "stale_memex",
+                "detail": f"memex last updated {mx.get('updated_ago', 'unknown')}",
+            }
+        )
 
     visibility = runtime_metrics_status(user_id)
     file_logging = visibility["file_logging"]
@@ -278,6 +287,21 @@ def memex_health(db, user_id: str) -> dict:
     hours = _hours_ago(memex.get("updated_at") or memex.get("created_at"))
     memory_count = db.get_graph_stats(user_id)["memories"]
 
+    synth = synthesis_health(db, user_id)
+    synth_assessment = str(synth.get("assessment") or "unknown")
+    synth_last_status = str(synth.get("last_status") or "unknown")
+    if synth_assessment == "degraded":
+        assessment = "stale"
+    elif hours is not None and hours >= 24:
+        synth_healthy = (
+            synth_assessment in {"active", "recent", "idle"} or synth_last_status == "completed"
+        )
+        assessment = (
+            "quiet" if synth_healthy and not _has_stale_pending_records(user_id) else "stale"
+        )
+    else:
+        assessment = _assess_staleness(hours)
+
     return {
         "exists": True,
         "lines": lines,
@@ -285,7 +309,7 @@ def memex_health(db, user_id: str) -> dict:
         "updated_ago": _human_ago(hours),
         "updated_hours": hours,
         "memories": memory_count,
-        "assessment": _assess_staleness(hours),
+        "assessment": assessment,
     }
 
 

@@ -196,6 +196,7 @@ def test_daemon_ipc_start_returns_false_when_socket_bind_is_denied(
 def test_daemon_ipc_start_refuses_to_clobber_live_socket(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("syke.daemon.ipc.IPC_DIR", tmp_path)
     server = DaemonIpcServer("test_user", lambda *_args, **_kwargs: ("ok", {}))
+    server.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     server.socket_path.write_text("", encoding="utf-8")
 
     with (

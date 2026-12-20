@@ -3,11 +3,11 @@ set -euo pipefail
 
 echo "==> Setting up Syke"
 
-syke setup --yes
+syke setup
 
-syke auth status
-syke doctor
-syke status
+syke setup auth status
+syke trust doctor
+syke trust status
 
 echo "==> Done. Graph: ~/.syke/workspace/syke.db"
 echo "==> Protected sessions: ~/.syke/control/sessions/"

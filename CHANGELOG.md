@@ -2,6 +2,50 @@
 
 All notable changes to Syke are documented here.
 
+## [Unreleased]
+
+### Own-device encrypted mesh, pairing and pages
+
+- Added the open `syke.protocol.v2` wire protocol (CC0-1.0, this version only) over `NIP-59` gift wraps, `NIP-42` relay auth, and `syke-blob-v1` AES-256-GCM Blossom blobs (`>24 KiB` `_blob_ref` spillover). Each machine keeps its own `syke.db`, which is never merged, and Pass-0 reconciles the owner roster and revocations.
+- Added `SykeNetRuntime` inside the daemon. It opens no sockets until a device is paired; once paired it keeps one WebSocket for push and catches up after sleep with a 5s clock-drift window. It stores 1-hop `peer/note` summaries apart from memory (`~/.syke/mesh/peers/`, `peer_state.sqlite`), and runs remote asks without SSH (`syke ask --on <peer|auto>`, `--jobs`, `--job <id>`) with streaming `task/update` deltas, `task/steer`, and `thread/sync_req` / `thread/sync_res`.
+- Added compact binary `sp2_` pairing (`kind:21059`, NIP-44 v2) with a deterministic 6-digit SAS code, optional co-admin authority for a second computer, a fixed non-admin boundary for phones, tablets and browsers, 1-scan QR pairing (`?p=sp2_...`), and the 3-tab Pair device modal (`Phone / tablet`, `Another Syke`, `Other browser`).
+- Added encrypted HTML pages saved in place (`syke page save|list|open|remove`) with stable `#page=<id>` links that refresh when the source file changes, key-free local viewing on `127.0.0.1:8765` (with a human-only `--standalone` fallback), and human-gated external sharing (`syke share` for fragment-key friend links and owner-signed public snapshots).
+- Added the Go relay (`deploy/relay/`: owner-pubkey allowlist, live `kind:30000` allowlist updates, Blossom, `/public/{slug}`) and the static PWA viewer (`viewer/`) with commit-stamped builds (`version.json`, `?v=<short_sha>`), desktop handoff to the local daemon, and PWA self-update (`↻`).
+- Added `syke setup config set-network` (`--relay`, `--viewer`, `--public-url`, `--add-backup-relay`, `--clear-backup-relays`) and the `SYKE_RELAY_URL`, `SYKE_VIEWER_URL`, `SYKE_PUBLIC_URL` and `SYKE_NET_DISABLED` overrides.
+
+### Self-hosted relay
+
+- Added a `Dockerfile`, `docker-compose.yml` and `fly.toml` for `syke-relay`. The relay reads its configuration from environment variables, so it starts with `docker compose up -d` or on Fly.io without editing config files.
+- Added `syke setup relay id` to print the owner key a relay should allow, `syke setup relay use <url>` to point this machine at a relay, and `syke setup relay check` to confirm the relay answers.
+- `syke-relay` now serves `/public/` snapshots directly.
+
+### Agent CLI, harness hooks and Claude Desktop
+
+- Consolidated the CLI into 8 top-level verbs (`memex`, `ask`, `record`, `page`, `peers`, `share`, `trust`, `setup`) with offline agent discovery (`syke --json`, `syke --search "<intent>"`, `syke <cmd> --schema`) and daemon IPC fallbacks when called from sandboxed harnesses.
+- Added pure-Python `SessionStart` hooks (Space-aware `<syke_memex>` and `<syke_mesh>` injection) and `PreToolUse` guards (human-gating `syke share`, blocking `--direct-key` and `syke trust panic`) for Google Antigravity, Claude Code and Codex, installed by `syke setup harnesses --fix` and `syke trust doctor --fix --skills`.
+- Added Claude Desktop (`claude-desktop`) as the 9th observed harness (`local-agent-mode-sessions`, `claude-code-sessions`, and the `IndexedDB/https_claude.ai_0.indexeddb.leveldb` metadata cache on macOS, Linux and Windows).
+
+### Syke v2 harness, Spaces and self-learning
+
+- Added the bundled `pi_host.mjs` ESM host (direct Pi bundle boot with the Node V8 compile cache, a `set_turn_context` RPC, and structured `session_before_compact` checkpoints).
+- Added 4 bounded warm Pi pools (`foreground`, `remote_ro`, `worker_ro`, `worker_untrusted`) kept apart from wakes, so a wake never blocks a conversation.
+- Added persistent threads (`~/.syke/control/threads.sqlite`, WAL, mode `0600`), multiplexed SSE (`GET /api/events` with `Last-Event-ID` replay), mid-turn `steer` / `follow_up` / `abort`, and `[ask] interactive_timeout = 120` (`min(timeout, interactive_timeout)`).
+- Added 3 native agent tools over the token-scoped read-only socket (`daemon-<user>-ro.sock`): `syke_remember`, `spawn_worker` (`worker_ro`, `worker_untrusted`, `on_peer`, and out-of-band JSONL session forks), and `syke_runtime`.
+- Added Spaces (`~/.syke/spaces.json`, `syke setup spaces list|add|remove|check`, `syke record --space <id>`). A `--local` (`local_only`) Space stays off peers, Blossom uploads, remote sync and steering, and remote tool sandboxes.
+- Syke now reflects on its conversations: wakes see `syke:thread:*` sessions, `skills_fingerprint` reloads the warm pools when `workspace/skills/` changes, and interactive prompts use three cache-stable bands (`syke_self.md`, then `syke_memory`, then a short per-turn `<turn_meta>` tail).
+
+### Runtime control from chat, live `/models` and unpinned Pi
+
+- Unpinned the managed Pi runtime above `0.87.1` and added `syke setup pi status [--check]` and `syke setup pi upgrade [--version latest|<semver>]`. Upgrades install into a staging prefix, pass a 9-export ESM, `ModelRuntime` and `--version` smoke test, swap atomically with a backup, and refresh the pools and catalog.
+- Added host-side live `/models` discovery (5s timeout, 2 MiB cap, same-origin redirects only, Bearer and Anthropic `x-api-key` auth, falls back to the cached catalog offline), merged with Pi's catalog and custom `models.json` entries (`openai-completions`, `openai-responses`, `anthropic-messages`).
+- Added approval cards in the web UI and the paired PWA (`switch_model`, `configure_provider`, `start_oauth`, `upgrade_pi`) over direct 1-hop E2EE `control/action` / `control/result`. Each change runs a 35s canary probe with byte-for-byte `pi-agent/{auth,settings,models}.json` rollback. A `base_url` change requires a fresh API key. OAuth runs headless and prefers `device-code` for phone sessions, with a `Copy link` button and localhost redirect guidance.
+
+### Security and sandbox
+
+- Added model-tool sandboxing on three backends: macOS `seatbelt` (`/usr/bin/sandbox-exec`), Linux `bwrap` (Bubblewrap mount, PID, IPC and net namespaces, probed at startup), and a fail-closed `restricted_js` fallback (shell off, realpath, symlink and NTFS ADS checks) on Windows or Linux without usable `bwrap`.
+- Tightened sandbox boundaries with credential-only denies inside `~/.claude` and Claude Desktop (`claude_desktop_config.json`, `Cookies`, `Local Storage` and others), read and write denies for `.env`, `.env.*` and `.envrc`, denies for the privileged daemon socket and the web UI port, and kernel denies for `local_only` Space roots on remote and untrusted runs.
+- Added Linux loopback web session unlock (`syke setup web --open` turns a `#auth=` session token into an HttpOnly cookie) for changes and device pairing, plus `safe_reader` hardlink, symlink and base64-asset secret scanning when bundling HTML pages.
+
 ## [0.6.3] - 2026-12-08
 
 ### Memory And Runtime
@@ -148,7 +192,7 @@ All notable changes to Syke are documented here.
 
 This release makes Syke's current authority model explicit: one mutable graph,
 protected operational evidence, native Pi sessions, and host-controlled
-acceptance and recovery. It deliberately drops historical compatibility rather
+acceptance and recovery. It intentionally drops historical compatibility rather
 than carrying ambiguous state into the pre-1.0 runtime.
 
 ### Breaking
@@ -654,7 +698,7 @@ and skill surfaces power users already live inside.
   - harness activity is captured into an append-only ledger
   - adapter generation is held to the current session contract
   - file watcher restart behavior is durable across warm restarts
-- Distribution is now deliberately local-first and CLI-first:
+- Distribution is now intentionally local-first and CLI-first:
   - `syke ask`
   - `syke memex`
   - `syke record`

@@ -1,0 +1,135 @@
+# Caddyfile for syke-relay. One domain is all you need.
+#
+# Values come from the environment:
+#   SYKE_RELAY_DOMAIN=relay.example.com   (required)
+#   SYKE_ACME_EMAIL=you@example.com       (required)
+#   SYKE_RELAY_UPSTREAM                   (optional, default 127.0.0.1:3334; docker compose sets syke-relay:3334)
+#   SYKE_CADDY_ADMIN                      (optional, default unix//run/syke-caddy/admin.sock for syke-caddy.service)
+#
+# docker compose: docker-compose.yml mounts this file and reads .env.
+# systemd (deploy-relay.sh): installed as /etc/syke-relay/Caddyfile, env from /etc/syke-relay/caddy.env.
+{
+    admin {$SYKE_CADDY_ADMIN:unix//run/syke-caddy/admin.sock}
+    email {$SYKE_ACME_EMAIL}
+    servers {
+        timeouts {
+            read_header 10s
+            idle 5m
+        }
+    }
+}
+
+# Blind Nostr relay (wss://), Blossom encrypted blobs (/upload, /<sha256>, /blob/<sha256>),
+# and public pages (/public/<slug>, served by syke-relay with a sandbox CSP).
+{$SYKE_RELAY_DOMAIN} {
+    encode zstd gzip
+
+    request_body {
+        max_size 26MB
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    @cors_preflight method OPTIONS
+    handle @cors_preflight {
+        header Access-Control-Allow-Origin "*"
+        header Access-Control-Allow-Methods "GET, HEAD, PUT, DELETE, OPTIONS"
+        header Access-Control-Allow-Headers "Authorization, Content-Type, Accept, X-SHA-256, X-Content-Type, X-Content-Length"
+        header Access-Control-Max-Age "86400"
+        respond "" 204
+    }
+
+    handle_path /blob/* {
+        header Access-Control-Allow-Origin "*"
+        header Access-Control-Expose-Headers "Content-Length, Content-Type, ETag"
+        header Cache-Control "public, max-age=31536000, immutable"
+        header Content-Disposition "attachment"
+        reverse_proxy {$SYKE_RELAY_UPSTREAM:127.0.0.1:3334} {
+            header_down -Access-Control-Allow-Origin
+            header_down -Access-Control-Allow-Methods
+            header_down -Access-Control-Allow-Headers
+        }
+    }
+
+    handle /healthz {
+        header Cache-Control "no-store"
+        header Access-Control-Allow-Origin "*"
+        reverse_proxy {$SYKE_RELAY_UPSTREAM:127.0.0.1:3334}
+    }
+
+    handle /public/* {
+        reverse_proxy {$SYKE_RELAY_UPSTREAM:127.0.0.1:3334}
+    }
+
+    handle {
+        header Access-Control-Allow-Origin "*"
+        header Access-Control-Expose-Headers "Content-Length, Content-Type, ETag"
+        reverse_proxy {$SYKE_RELAY_UPSTREAM:127.0.0.1:3334} {
+            flush_interval -1
+            header_down -Access-Control-Allow-Origin
+            header_down -Access-Control-Allow-Methods
+            header_down -Access-Control-Allow-Headers
+        }
+    }
+}
+
+# Optional: public pages on a second domain (p.example.com) instead of relay.example.com/public.
+# Uncomment, set SYKE_PUBLIC_DOMAIN, then on each machine run:
+#   syke setup relay use https://relay.example.com --public-url https://p.example.com
+#
+# {$SYKE_PUBLIC_DOMAIN} {
+#     root * /var/www/syke-public
+#     encode zstd gzip
+#
+#     header {
+#         Strict-Transport-Security "max-age=31536000; includeSubDomains"
+#         Content-Security-Policy "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+#         X-Content-Type-Options "nosniff"
+#         Referrer-Policy "no-referrer"
+#         Permissions-Policy "camera=(), microphone=(), geolocation=()"
+#         X-Robots-Tag "noindex, nofollow"
+#         Cache-Control "public, max-age=300, stale-while-revalidate=86400"
+#         -Server
+#     }
+#
+#     @dotfiles path */.* /.*
+#     respond @dotfiles 404
+#
+#     try_files {path} {path}/index.html =404
+#     file_server {
+#         hide .*
+#     }
+# }
+
+# Optional: self-hosted static viewer (copy the repo's viewer/ to /var/www/syke-viewer).
+# The hosted viewer at https://view.mysyke.com already works with any HTTPS relay, so most
+# people skip this. Uncomment and set SYKE_VIEWER_DOMAIN to use it.
+#
+# {$SYKE_VIEWER_DOMAIN} {
+#     root * /var/www/syke-viewer
+#     encode zstd gzip
+#
+#     header {
+#         Strict-Transport-Security "max-age=31536000; includeSubDomains"
+#         X-Content-Type-Options "nosniff"
+#         Referrer-Policy "no-referrer"
+#         Permissions-Policy "camera=(self), microphone=(), geolocation=()"
+#         -Server
+#     }
+#
+#     @sandbox path /sandbox/frame.html
+#     header @sandbox Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none';"
+#
+#     @dotfiles path */.* /.*
+#     respond @dotfiles 404
+#
+#     try_files {path} {path}/index.html =404
+#     file_server {
+#         hide .*
+#     }
+# }

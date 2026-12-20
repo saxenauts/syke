@@ -3,7 +3,7 @@
 #
 # Usage:
 #   bash scripts/fresh-install-test.sh --run
-#   bash scripts/fresh-install-test.sh --run --wheel dist/syke-0.5.7-py3-none-any.whl
+#   bash scripts/fresh-install-test.sh --run --wheel dist/syke-<version>-py3-none-any.whl
 #   bash scripts/fresh-install-test.sh --run --allow-needs-runtime
 
 set -euo pipefail
@@ -101,7 +101,7 @@ AGENT_EXIT_1="$TMP_ROOT/setup-agent-1.exit"
 STATUS_JSON="$TMP_ROOT/status.json"
 
 echo "[fresh-agent] status before setup"
-"$SYKE_BIN" --user "$USER_ID" status --json >"$STATUS_JSON"
+"$SYKE_BIN" --user "$USER_ID" trust status --json >"$STATUS_JSON"
 set +e
 "$SYKE_BIN" --user "$USER_ID" setup --agent >"$AGENT_JSON_1"
 agent_exit_1=$?
@@ -123,7 +123,7 @@ allowed = {"needs_provider", "complete"}
 if allow_runtime == "true":
     allowed.add("needs_runtime")
 assert payload["status"] in allowed, payload
-assert payload["exit_code"] in {0, 1, 2, 3}, payload
+assert payload["exit_code"] in {0, 1, 2, 3, 4}, payload
 assert code == payload["exit_code"], (code, payload["exit_code"], payload)
 print(f"[fresh-agent] step1 status={payload['status']} exit={code}")
 PY

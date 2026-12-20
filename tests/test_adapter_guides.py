@@ -9,6 +9,7 @@ from syke.observe.seeds import get_seed_adapter_md_path
 _MEMORY_MARKER_BY_SOURCE = {
     "antigravity": "`~/.gemini/antigravity/brain/`",
     "claude-code": "`~/.claude/projects/<project-key>/memory/MEMORY.md`",
+    "claude-desktop": "No separate local durable memory surface is confirmed.",
     "codex": "`~/.codex/memories/`",
     "copilot": "No separate local durable memory surface is confirmed.",
     "cursor": "`aicontext.personalContext`",

@@ -168,7 +168,10 @@ def _detail_for_state(payload: dict[str, Any], *, identity_matches: bool = True)
     if isinstance(error, str) and error:
         return f"protected-folder check failed: {error}"
     if not identity_matches:
-        return "Syke's background runtime changed; run `syke doctor` in a terminal to verify access"
+        return (
+            "Syke's background runtime changed; "
+            "run `syke trust doctor` in a terminal to verify access"
+        )
     folders = payload.get("folders")
     folder_payload = folders if isinstance(folders, dict) else {}
     ok, blocked = _folder_summary(folder_payload)
@@ -178,7 +181,7 @@ def _detail_for_state(payload: dict[str, Any], *, identity_matches: bool = True)
         names = ", ".join(blocked)
         return (
             f"blocked: {names}. Open System Settings > Privacy & Security > Files & Folders, "
-            "enable access for Python or Syke, then run `syke doctor`"
+            "enable access for Python or Syke, then run `syke trust doctor`"
         )
     return "protected folders have not been checked"
 
@@ -277,6 +280,24 @@ def run_probe_worker(result_path: Path) -> int:
     return 0 if completed.returncode == 0 else 1
 
 
+_PROBE_LOG_ERROR_MARKERS = (
+    "no such command",
+    "traceback",
+    "error:",
+    "usage:",
+    "exception",
+    "command not found",
+    "permission denied",
+    "modulenotfounderror",
+    "syntaxerror",
+)
+
+
+def _probe_log_has_error(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _PROBE_LOG_ERROR_MARKERS)
+
+
 def _run_launchd_probe(
     *,
     launcher: Path,
@@ -335,12 +356,24 @@ def _run_launchd_probe(
                     timeout=10,
                     check=False,
                 )
-                status_text = status.stdout.lower()
-                if "state = exited" in status_text:
-                    try:
-                        detail = log_path.read_text(encoding="utf-8").strip()
-                    except OSError:
-                        detail = ""
+                status_text = (status.stdout or "").lower()
+                # Re-check result_path in case the probe wrote it right before exiting.
+                result = _read_json(result_path)
+                if result is not None:
+                    return result
+                try:
+                    log_detail = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    log_detail = ""
+                job_not_running = (
+                    status.returncode != 0
+                    or "state = exited" in status_text
+                    or "state = not running" in status_text
+                )
+                if job_not_running or _probe_log_has_error(log_detail):
+                    detail = (
+                        log_detail or (status.stderr or "").strip() or (status.stdout or "").strip()
+                    )
                     raise RuntimeError(
                         "macOS folder check exited without a result"
                         + (f": {detail[-1000:]}" if detail else "")

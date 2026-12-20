@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -349,10 +350,15 @@ def _no_access_paths() -> list[str]:
 
     denied = [_home_relative(path) for path in _credential_deny_paths()]
     # /tmp is outside every allow rule unless $TMPDIR itself lives there.
-    shared_tmp = Path("/private/tmp")
-    temp_roots = [Path(path).resolve() for path in child_temp_paths()]
-    if not any(root.is_relative_to(shared_tmp) for root in temp_roots):
-        denied.append("/tmp")
+    if sys.platform != "win32":
+        shared_tmps = (
+            (Path("/private/tmp"), Path("/tmp")) if sys.platform == "darwin" else (Path("/tmp"),)
+        )
+        temp_roots = [Path(path).resolve() for path in child_temp_paths()]
+        if not any(
+            root.is_relative_to(shared_tmp) for root in temp_roots for shared_tmp in shared_tmps
+        ):
+            denied.append("/tmp")
     return denied
 
 
@@ -435,22 +441,31 @@ def _recent_runs_lines(
     latest_receipt_time = _parse_time(
         (latest_receipt or {}).get("completed_at") or (latest_receipt or {}).get("started_at")
     )
-    asks = list_sessions(sessions_path, kind="ask", limit=1)
-    latest_ask = asks[0] if asks else None
-    if latest_ask:
-        ask_time = _parse_time(latest_ask.get("completed_at") or latest_ask.get("started_at"))
+    asks = list_sessions(sessions_path, kind="ask", limit=20)
+    recent_asks_with_time: list[tuple[datetime, dict[str, Any]]] = []
+    for ask in asks:
+        ask_time = _parse_time(ask.get("completed_at") or ask.get("started_at"))
         if latest_receipt_time is None or (ask_time is not None and ask_time > latest_receipt_time):
-            ask_id = _short(
-                latest_ask.get("operation_id") or latest_ask.get("id") or "unknown", 120
-            )
-            status = _short(latest_ask.get("status") or "unknown", 40)
-            error = latest_ask.get("error")
-            error_text = f": {_short(error)}" if error else ""
-            lines.append(
-                f"- Latest ask {ask_id} at "
-                f"{_local_time(latest_ask.get('completed_at') or latest_ask.get('started_at'))}, "
-                f"{status}{error_text}. Session: {_short(latest_ask.get('path'), 500)}."
-            )
+            recent_asks_with_time.append((ask_time or datetime.min.replace(tzinfo=UTC), ask))
+    recent_asks_with_time.sort(key=lambda item: item[0], reverse=True)
+    for index, (_ask_time, ask) in enumerate(recent_asks_with_time[:5]):
+        ask_id = _short(ask.get("operation_id") or ask.get("id") or "unknown", 120)
+        status = _short(ask.get("status") or "unknown", 40)
+        error = ask.get("error")
+        error_text = f": {_short(error)}" if error else ""
+        metrics_parts: list[str] = []
+        raw_duration_ms = ask.get("duration_ms")
+        if isinstance(raw_duration_ms, (int, float)):
+            metrics_parts.append(f"{max(0, round(raw_duration_ms / 1000)):,} s")
+        metrics_parts.append(_plural(int(ask.get("num_turns") or 0), "turn"))
+        metrics_parts.append(_plural(int(ask.get("tool_calls_count") or 0), "tool call"))
+        metrics_text = f" ({', '.join(metrics_parts)})"
+        label = "Latest ask" if index == 0 else "Recent ask"
+        lines.append(
+            f"- {label} {ask_id} at "
+            f"{_local_time(ask.get('completed_at') or ask.get('started_at'))}, "
+            f"{status}{error_text}{metrics_text}. Session: {_short(ask.get('path'), 500)}."
+        )
     return lines, failed_latest
 
 
@@ -463,7 +478,7 @@ def _model_text(sessions_path: Path) -> str:
     return " / ".join(parts) or "unknown"
 
 
-def build_self_view(
+def build_static_contract(
     db: SykeDB,
     user_id: str,
     *,
@@ -472,13 +487,16 @@ def build_self_view(
     context: str = "synthesis",
     home: Path | None = None,
     selected_sources: tuple[str, ...] | None = None,
+    remote_readonly: bool = False,
+    workspace_ro: bool = False,
 ) -> str:
-    """Render the current self-observation projection without storing it.
+    """Render the cache-stable static self-observation contract (zero volatile telemetry).
 
-    Each fact has one owner: this run's kind, id, reference time and time limit
-    live in the run block, and the MEMEX size lives in the MEMEX header.
+    Contains paths, source roots, graph schema, and mode-accurate capabilities only:
+    ZERO byte sizes, ZERO memory/link counts, ZERO timestamps, and ZERO recent-run IDs.
     """
-    del context  # Every run sees the same facts; the run block names the kind.
+    del context  # Write/read-only rules are controlled by remote_readonly and workspace_ro.
+    effective_ro = bool(remote_readonly or workspace_ro)
     workspace = workspace_root.expanduser().resolve()
     graph_path = _path_text(db.db_path)
     sessions_path = _sessions_path(workspace, session_dir)
@@ -498,14 +516,12 @@ def build_self_view(
         "## Syke",
         "",
         f"- Person: {_short(user_id, 120)}. Syke {_short(__version__, 80)}, installed read-only "
-        f"at {installed_core}. Model: {_model_text(sessions_path)}. Wakes are scheduled every "
+        f"at {installed_core}. Wakes are scheduled every "
         f"{max(1, DAEMON_INTERVAL // 60):,} minutes.",
+        f"- This run's session is being written now as the newest file in {sessions_path}.",
+        f"- Workspace skills: {workspace / 'skills'} "
+        "(folders with a SKILL.md load into every run).",
     ]
-    lines.append(
-        f"- This run's session is being written now as the newest file in {sessions_path}."
-    )
-    lines.append(_operating_notes_line(workspace))
-    lines.append(_skills_line(workspace))
 
     read_roots = sandbox_read_paths()
     computer_home = str(Path.home().expanduser().resolve())
@@ -517,42 +533,76 @@ def build_self_view(
     protected = ", ".join(
         str(control_dir / name) for name in ("sessions", "receipts", "records", "recovery")
     )
-    lines.extend(
-        [
-            "",
-            "## Paths",
-            "",
-            f"- Writable: {workspace} (your workspace: work here and keep anything you'll "
-            f"reuse there) and {runtime_root}, which holds $TMPDIR ({runtime_root / 'tmp'}) "
-            "for scratch. syke.db and its -wal and -shm files can be written but not deleted "
-            "or renamed: the -wal file holds saved changes not yet in syke.db.",
-            f"- Readable, not writable: {read_text}, installed Syke, and Syke's "
-            f"protected evidence: {protected}.",
-            f"- No access: {', '.join(_no_access_paths())}.",
-        ]
-    )
-    if not sandbox_enabled():
-        lines.append(
-            "- The OS sandbox is off: tools have the running process's permissions, so the "
-            "lines above are policy, not enforced."
+    no_access = _no_access_paths()
+    if remote_readonly:
+        no_access_text = ", ".join(dict.fromkeys([*no_access, "~/.syke/network"]))
+        lines.extend(
+            [
+                "",
+                "## Paths",
+                "",
+                f"- Read-only mode: this is a remote chat session. Your workspace ({workspace}), "
+                "syke.db, and local files are read-only — do not attempt to write files, save "
+                f"memories, or modify syke.db. Only scratch $TMPDIR ({runtime_root / 'tmp'}) is "
+                "writable for transient command plumbing.",
+                f"- Readable, not writable: {workspace}, {read_text}, installed Syke, and Syke's "
+                f"protected evidence: {protected}.",
+                f"- No access: {no_access_text}.",
+            ]
         )
-    lines.append("- Outbound network is open.")
-
-    workspace_state = _top_level_sizes(workspace, graph_file_paths(graph_path))
-    runtime_state = _top_level_sizes(runtime_root)
-    lines.append(_workspace_line(workspace_state, runtime_state))
-    workspace_over = workspace_state["total_bytes"] > WORKSPACE_LIMIT_BYTES
-    runtime_over = runtime_state["total_bytes"] > RUNTIME_LIMIT_BYTES
-    lines.append(
-        f"- Sizes: workspace {_format_bytes(workspace_state['total_bytes'])} / "
-        f"{_format_bytes(WORKSPACE_LIMIT_BYTES)} (not counting syke.db), runtime "
-        f"{_format_bytes(runtime_state['total_bytes'])} / {_format_bytes(RUNTIME_LIMIT_BYTES)}. "
-        "A wake that ends with either over its limit is sent back to fix it; if one is "
-        "already over, it may shrink or stay, not grow."
-    )
-    unreadable = workspace_state["errors"] + runtime_state["errors"]
-    if unreadable:
-        lines.append(f"- {_plural(unreadable, 'entry', 'entries')} could not be read while sizing.")
+        if not sandbox_enabled():
+            lines.append(
+                "- The OS sandbox is off: tools have the running process's permissions, so the "
+                "lines above are policy, not enforced."
+            )
+        lines.append(
+            "- Outbound network is disabled — both outbound internet and localhost TCP/HTTP "
+            "(127.0.0.1) are blocked; only local daemon IPC over Unix socket is available for "
+            "paired peer queries when permitted."
+        )
+    elif workspace_ro:
+        lines.extend(
+            [
+                "",
+                "## Paths",
+                "",
+                f"- Workspace read-only mode: your workspace ({workspace}), syke.db, and local "
+                "files are read-only — do not try to write workspace files or modify syke.db "
+                "directly; use `syke_remember` if a durable fact or decision needs saving "
+                "(consolidation folds it into syke.db). Only scratch $TMPDIR "
+                f"({runtime_root / 'tmp'}) is writable for transient command plumbing.",
+                f"- Readable, not writable: {workspace}, {read_text}, installed Syke, and Syke's "
+                f"protected evidence: {protected}.",
+                f"- No access: {', '.join(no_access)}.",
+            ]
+        )
+        if not sandbox_enabled():
+            lines.append(
+                "- The OS sandbox is off: tools have the running process's permissions, so the "
+                "lines above are policy, not enforced."
+            )
+        lines.append("- Outbound network is open.")
+    else:
+        lines.extend(
+            [
+                "",
+                "## Paths",
+                "",
+                f"- Writable: {workspace} (your workspace: work here and keep anything you'll "
+                f"reuse there) and {runtime_root}, which holds $TMPDIR ({runtime_root / 'tmp'}) "
+                "for scratch. syke.db and its -wal and -shm files can be written but not deleted "
+                "or renamed: the -wal file holds saved changes not yet in syke.db.",
+                f"- Readable, not writable: {read_text}, installed Syke, and Syke's "
+                f"protected evidence: {protected}.",
+                f"- No access: {', '.join(no_access)}.",
+            ]
+        )
+        if not sandbox_enabled():
+            lines.append(
+                "- The OS sandbox is off: tools have the running process's permissions, so the "
+                "lines above are policy, not enforced."
+            )
+        lines.append("- Outbound network is open.")
 
     lines.extend(
         [
@@ -562,44 +612,121 @@ def build_self_view(
             *_source_inventory_lines(workspace, home=home, selected_sources=selected_sources),
         ]
     )
+    mesh_peers_dir = (home or Path.home()).expanduser().resolve() / ".syke" / "mesh" / "peers"
+    try:
+        peer_files = sorted(
+            p.name for p in mesh_peers_dir.glob("*.md") if p.is_file() and p.name != "INDEX.md"
+        )
+    except OSError:
+        peer_files = []
+    if peer_files:
+        listed_peers = ", ".join(peer_files[:LISTED_ID_LIMIT])
+        lines.append(
+            f"- Sibling peer notes (read-only context from your other paired machines, "
+            f"outside syke.db): {mesh_peers_dir}/ ({listed_peers})."
+        )
+
+    if effective_ro:
+        lines.extend(
+            [
+                "",
+                "## Graph",
+                "",
+                f"- {graph_path}, bound to {_short(user_id, 120)}; read-only in this session. "
+                "Query it with read-only sqlite3 SELECT statements through `bash`.",
+                "- `memories(id TEXT PRIMARY KEY, user_id TEXT, content TEXT, created_at TEXT, "
+                "updated_at TEXT)`; every row is current.",
+                "- `links(id TEXT PRIMARY KEY, user_id TEXT, source_id TEXT, target_id TEXT, "
+                "reason TEXT, created_at TEXT)`",
+                "- `current_memex(singleton INTEGER PRIMARY KEY, id TEXT, user_id TEXT, content "
+                f"TEXT, created_at TEXT, updated_at TEXT)`: one row, {memex_id}.",
+                "- `memories_fts(memory_id, content)`: FTS5, kept in step with `memories`. "
+                "Full-text search is `MATCH` on `memories_fts` joined on "
+                "`memories_fts.memory_id = memories.id`; `memories.content MATCH` does not work.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "## Graph",
+                "",
+                f"- {graph_path}, bound to {_short(user_id, 120)}; that identity is fixed. Read "
+                "and write it with sqlite3 through `bash`; the host has no write command for it.",
+                "- `memories(id TEXT PRIMARY KEY, user_id TEXT, content TEXT, created_at TEXT, "
+                "updated_at TEXT)`; every row is current.",
+                "- `links(id TEXT PRIMARY KEY, user_id TEXT, source_id TEXT, target_id TEXT, "
+                "reason TEXT, created_at TEXT)`",
+                "- `current_memex(singleton INTEGER PRIMARY KEY, id TEXT, user_id TEXT, content "
+                f"TEXT, created_at TEXT, updated_at TEXT)`: one row, {memex_id}. The host keeps "
+                "MEMEX history outside syke.db; don't add history rows.",
+                "- `memories_fts(memory_id, content)`: FTS5, kept in step with `memories`. "
+                "Full-text search is `MATCH` on `memories_fts` joined on "
+                "`memories_fts.memory_id = memories.id`; `memories.content MATCH` does not work.",
+                f"- Each memory has a {MEMORY_TOKEN_LIMIT:,}-token budget (o200k_base). A memory "
+                "created or revised over it is rejected; one already over may shrink or hold, not "
+                "grow.",
+                "- Resolve a shortened ID to the full ID before using it to change a row or as a "
+                "link endpoint.",
+                "- After a wake the host checks: SQLite integrity; the single identity; existing "
+                "memories, links and the MEMEX row keep their id and created_at; every link has an "
+                "id, a reason and two existing memory ids, so delete a memory's links before the "
+                f"memory; memory budgets; MEMEX within {MEMEX_TOKEN_LIMIT:,} tokens; the "
+                "operating notes, workspace and runtime limits; "
+                "`memories_fts` matches `memories`. On rejection it restores syke.db and sends the "
+                f"issues back, up to {MAX_ACCEPTANCE_REPAIR_PROMPTS} times within the same time "
+                "limit.",
+                "- If syke.db doesn't match this description, stop changing it and write down the "
+                "mismatch.",
+            ]
+        )
+
+    return "\n".join(lines)
+
+
+def build_live_telemetry(
+    db: SykeDB,
+    user_id: str,
+    *,
+    workspace_root: Path,
+    session_dir: Path | None = None,
+    home: Path | None = None,
+) -> str:
+    """Render volatile live telemetry (workspace byte sizes, graph counts, recent runs, flags)."""
+    del home
+    workspace = workspace_root.expanduser().resolve()
+    graph_path = _path_text(db.db_path)
+    sessions_path = _sessions_path(workspace, session_dir)
+    control_dir = sessions_path.parent
+    runtime_root = control_dir / "runtime"
+    memex = db.get_memex(user_id)
+
+    workspace_state = _top_level_sizes(workspace, graph_file_paths(graph_path))
+    runtime_state = _top_level_sizes(runtime_root)
+    workspace_over = workspace_state["total_bytes"] > WORKSPACE_LIMIT_BYTES
+    runtime_over = runtime_state["total_bytes"] > RUNTIME_LIMIT_BYTES
+
+    lines = [
+        "# Live state",
+        "",
+        f"- Model: {_model_text(sessions_path)}.",
+        _operating_notes_line(workspace),
+        _skills_line(workspace),
+        _workspace_line(workspace_state, runtime_state),
+        f"- Sizes: workspace {_format_bytes(workspace_state['total_bytes'])} / "
+        f"{_format_bytes(WORKSPACE_LIMIT_BYTES)} (not counting syke.db), runtime "
+        f"{_format_bytes(runtime_state['total_bytes'])} / {_format_bytes(RUNTIME_LIMIT_BYTES)}. "
+        "A wake that ends with either over its limit is sent back to fix it; if one is "
+        "already over, it may shrink or stay, not grow.",
+    ]
+    unreadable = workspace_state["errors"] + runtime_state["errors"]
+    if unreadable:
+        lines.append(f"- {_plural(unreadable, 'entry', 'entries')} could not be read while sizing.")
 
     graph = _graph_condition(db, user_id)
     missing = graph["missing_from_search"]
     over_budget = _memories_over_budget(db, user_id)
-    lines.extend(
-        [
-            "",
-            "## Graph",
-            "",
-            f"- {graph_path}, bound to {_short(user_id, 120)}; that identity is fixed. Read and "
-            "write it with sqlite3 through `bash`; the host has no write command for it.",
-            "- `memories(id TEXT PRIMARY KEY, user_id TEXT, content TEXT, created_at TEXT, "
-            "updated_at TEXT)`; every row is current.",
-            "- `links(id TEXT PRIMARY KEY, user_id TEXT, source_id TEXT, target_id TEXT, "
-            "reason TEXT, created_at TEXT)`",
-            "- `current_memex(singleton INTEGER PRIMARY KEY, id TEXT, user_id TEXT, content TEXT, "
-            f"created_at TEXT, updated_at TEXT)`: one row, {memex_id}. The host keeps MEMEX "
-            "history outside syke.db; don't add history rows.",
-            "- `memories_fts(memory_id, content)`: FTS5, kept in step with `memories`. Full-text "
-            "search is `MATCH` on `memories_fts` joined on `memories_fts.memory_id = "
-            "memories.id`; `memories.content MATCH` does not work.",
-            f"- Each memory has a {MEMORY_TOKEN_LIMIT:,}-token budget (o200k_base). A memory "
-            "created or revised over it is rejected; one already over may shrink or hold, not "
-            "grow.",
-            "- Resolve a shortened ID to the full ID before using it to change a row or as a "
-            "link endpoint.",
-            "- After a wake the host checks: SQLite integrity; the single identity; existing "
-            "memories, links and the MEMEX row keep their id and created_at; every link has an "
-            "id, a reason and two existing memory ids, so delete a memory's links before the "
-            f"memory; memory budgets; MEMEX within {MEMEX_TOKEN_LIMIT:,} tokens; the "
-            "operating notes, workspace and runtime limits; "
-            "`memories_fts` matches `memories`. On rejection it restores syke.db and sends the "
-            f"issues back, up to {MAX_ACCEPTANCE_REPAIR_PROMPTS} times within the same time "
-            "limit.",
-            "- If syke.db doesn't match this description, stop changing it and write down the "
-            "mismatch.",
-        ]
-    )
+
     now_line = f"- Now: {graph['memories']:,} memories, {graph['links']:,} links."
     if graph["unlinked"]:
         now_line += f" Unlinked: {_id_list(graph['unlinked'])}."
@@ -654,3 +781,45 @@ def build_self_view(
         attention.append("runtime over its limit")
     lines.extend(["", f"Needs attention: {'; '.join(attention) if attention else 'none'}."])
     return "\n".join(lines)
+
+
+def build_self_view(
+    db: SykeDB,
+    user_id: str,
+    *,
+    workspace_root: Path,
+    session_dir: Path | None = None,
+    context: str = "synthesis",
+    home: Path | None = None,
+    selected_sources: tuple[str, ...] | None = None,
+    remote_readonly: bool = False,
+    workspace_ro: bool = False,
+    include_live_telemetry: bool = True,
+) -> str:
+    """Render the current self-observation projection without storing it.
+
+    Combines the cache-stable static contract with optional live telemetry.
+    Each fact has one owner: this run's kind, id, reference time and time limit
+    live in the run block, and the MEMEX size lives in the MEMEX header.
+    """
+    static_block = build_static_contract(
+        db,
+        user_id,
+        workspace_root=workspace_root,
+        session_dir=session_dir,
+        context=context,
+        home=home,
+        selected_sources=selected_sources,
+        remote_readonly=remote_readonly,
+        workspace_ro=workspace_ro,
+    )
+    if not include_live_telemetry:
+        return static_block
+    live_block = build_live_telemetry(
+        db,
+        user_id,
+        workspace_root=workspace_root,
+        session_dir=session_dir,
+        home=home,
+    )
+    return f"{static_block}\n\n{live_block}"

@@ -225,3 +225,163 @@ def test_sandboxed_pi_bash_heredoc_uses_tmpdir(tmp_path: Path) -> None:
     assert "hello from heredoc" in result["output"]
     assert "shell:" in result["output"]
     assert "can't create temp file" not in result["output"]
+
+
+def test_seatbelt_workspace_ro_allows_stock_bash_heredoc_and_blocks_tmp_writes(
+    tmp_path: Path,
+) -> None:
+    """Stock macOS /bin/bash heredocs must succeed under workspace_ro=True while
+    ordinary /tmp listing and file writes remain denied."""
+    if not sandbox_available():
+        pytest.fail("macOS sandbox-exec is unavailable")
+
+    workspace = tmp_path / "workspace"
+    control = tmp_path / "control"
+    runtime = control / "runtime"
+    runtime_tmp = runtime / "tmp"
+    workspace.mkdir()
+    runtime_tmp.mkdir(parents=True)
+
+    profile = write_sandbox_profile(
+        workspace,
+        control_root=control,
+        runtime_root=runtime,
+        workspace_ro=True,
+    )
+    assert profile is not None
+    profile_text = profile.read_text(encoding="utf-8")
+    assert "^/private/tmp/sh-thd-" in profile_text
+    assert "^/private/var/tmp/sh-thd-" in profile_text
+
+    try:
+        for env_override in ({}, {"TMPDIR": str(runtime_tmp)}):
+            env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+            env.update(env_override)
+            completed = subprocess.run(
+                [
+                    "/usr/bin/sandbox-exec",
+                    "-f",
+                    str(profile),
+                    "/bin/bash",
+                    "-c",
+                    "cat <<'EOF'\nhello\nEOF",
+                ],
+                cwd=workspace,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            assert completed.returncode == 0, completed.stderr
+            assert completed.stdout == "hello\n"
+
+        # Arbitrary /tmp writes and directory listings remain blocked.
+        write_escape = subprocess.run(
+            [
+                "/usr/bin/sandbox-exec",
+                "-f",
+                str(profile),
+                "/bin/bash",
+                "-c",
+                "echo blocked > /tmp/syke-heredoc-escape-check",
+            ],
+            cwd=workspace,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert write_escape.returncode != 0
+        assert not Path("/tmp/syke-heredoc-escape-check").exists()
+
+        ls_tmp = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-f", str(profile), "/bin/bash", "-c", "ls /tmp"],
+            cwd=workspace,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert ls_tmp.returncode != 0
+    finally:
+        profile.unlink(missing_ok=True)
+
+
+def test_pi_tools_no_auto_promote_and_prefers_modern_bash(tmp_path: Path) -> None:
+    """Bash tool must never auto-promote via blockingBudgetMs and prefers modern bash."""
+    if not sandbox_available():
+        pytest.fail("macOS sandbox-exec is unavailable")
+    node_modules = _real_pi_node_modules()
+    node = node_modules.parent.parent / "bin" / "node"
+    if not node.is_file() or not os.access(node, os.X_OK):
+        pytest.fail(f"prepared Node.js runtime is unavailable: {node}")
+
+    extension_root = tmp_path / "extension"
+    extension_root.mkdir()
+    (extension_root / "node_modules").symlink_to(node_modules, target_is_directory=True)
+    shutil.copy2(
+        Path(__file__).resolve().parents[1] / "syke" / "runtime" / "pi_tools.mjs",
+        extension_root / "pi_tools.mjs",
+    )
+    harness = extension_root / "run-no-promote.mjs"
+    harness.write_text(
+        r"""
+import { createSykeToolsExtension, modelToolShell } from "./pi_tools.mjs";
+
+const hostEvents = [];
+const tools = [];
+const ext = createSykeToolsExtension({
+  getTurnContext: () => ({ blockingBudgetMs: 50, threadId: "th_test" }),
+  emitHostEvent: (ev) => hostEvents.push(ev),
+});
+ext({ registerTool: (tool) => tools.push(tool) });
+const bash = tools.find((t) => t.name === "bash");
+if (!bash) throw new Error("bash tool missing");
+
+const res = await bash.execute("no_promote_test", { command: "sleep 0.25 && printf done-ok" }, undefined);
+process.stdout.write(JSON.stringify({
+  shell: modelToolShell(),
+  hostEvents,
+  output: typeof res === "string" ? res : JSON.stringify(res),
+}));
+""",
+        encoding="utf-8",
+    )
+
+    workspace = tmp_path / "workspace"
+    control = tmp_path / "control"
+    runtime = control / "runtime"
+    workspace.mkdir()
+    runtime.mkdir(parents=True)
+    profile = write_sandbox_profile(workspace, control_root=control, runtime_root=runtime)
+    assert profile is not None
+
+    try:
+        completed = subprocess.run(
+            [node, str(harness)],
+            cwd=workspace,
+            env={**os.environ, "SYKE_TOOL_SANDBOX_PROFILE": str(profile)},
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    finally:
+        profile.unlink(missing_ok=True)
+
+    assert completed.returncode == 0, completed.stderr
+    data = json.loads(completed.stdout)
+    assert "done-ok" in data["output"]
+    assert "interactive budget" not in data["output"]
+    assert data["hostEvents"] == []
+    expected_shell = (
+        "/opt/homebrew/bin/bash"
+        if Path("/opt/homebrew/bin/bash").is_file() and os.access("/opt/homebrew/bin/bash", os.X_OK)
+        else (
+            "/usr/local/bin/bash"
+            if Path("/usr/local/bin/bash").is_file() and os.access("/usr/local/bin/bash", os.X_OK)
+            else "/bin/bash"
+        )
+    )
+    assert data["shell"] == expected_shell

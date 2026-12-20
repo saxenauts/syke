@@ -60,12 +60,14 @@ def run_health_check(user_id: str) -> dict:
     # Synthesis freshness — reuse health.py
     if db is not None:
         try:
+            from syke.cli_support.doctor import HEALTHY_SYNTHESIS_ASSESSMENTS
             from syke.health import synthesis_health
 
             synth = synthesis_health(db, user_id)
             synth_state = synth.get("assessment", "unknown")
             checks["synthesis"] = {
-                "ok": synth_state in ("active", "recent", "never_run"),
+                "ok": synth_state in (*HEALTHY_SYNTHESIS_ASSESSMENTS, "never_run")
+                or synth.get("last_status") == "completed",
                 "detail": synth_state,
             }
         except Exception as e:

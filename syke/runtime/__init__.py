@@ -26,19 +26,25 @@ def _normalize_runtime_key(
     workspace_dir: str | Path,
     session_dir: str | Path,
     model: str | None,
+    *,
+    thinking_level: str | None = None,
 ) -> tuple[str, str, str]:
     from syke.llm.pi_client import resolve_pi_launch_binding
+    from syke.llm.pi_install import get_installed_pi_version
     from syke.runtime.pi_settings import skills_fingerprint
     from syke.runtime.sandbox import sandbox_runtime_identity
 
+    del thinking_level  # Thinking level switches live via Pi RPC — never restart the process!
     workspace_path = Path(workspace_dir).expanduser().resolve()
     session_path = Path(session_dir).expanduser().resolve()
     binding = resolve_pi_launch_binding(model)
     provider = binding.provider or ""
+    skills_fp = skills_fingerprint(workspace_path)
+    pi_version = get_installed_pi_version() or ""
     return (
         str(workspace_path),
         str(session_path),
-        f"{provider}:{binding.model}:{sandbox_runtime_identity()}:{skills_fingerprint(workspace_path)}",
+        f"{provider}:{binding.model}:{sandbox_runtime_identity()}:{skills_fp}:{pi_version}",
     )
 
 
@@ -57,6 +63,9 @@ def start_pi_runtime(
     workspace_dir: str | Path,
     session_dir: str | Path,
     model: str | None = None,
+    *,
+    thinking_level: str | None = None,
+    user_id: str | None = None,
 ) -> PiRuntime:
     """Initialize and start the singleton Pi runtime."""
     global _runtime, _runtime_key
@@ -67,19 +76,28 @@ def start_pi_runtime(
             workspace_dir,
             session_dir,
             model,
+            thinking_level=thinking_level,
         )
 
-        if _runtime and _runtime.is_alive:
-            if _runtime_key == requested_key:
+        if _runtime is not None:
+            if _runtime.is_alive and _runtime_key == requested_key:
                 logger.debug("Pi runtime already running, returning existing instance")
                 return _runtime
 
-            logger.info(
-                "Pi runtime binding change requested (%s -> %s), restarting runtime",
-                _runtime_key,
-                requested_key,
-            )
-            _runtime.stop()
+            if _runtime.is_alive:
+                logger.info(
+                    "Pi runtime binding change requested (%s -> %s), restarting runtime",
+                    _runtime_key,
+                    requested_key,
+                )
+            else:
+                logger.info("Cleaning up dead Pi runtime before restarting")
+            try:
+                _runtime.stop()
+            except Exception:
+                logger.warning(
+                    "Pi runtime stop raised during restart; replacing anyway", exc_info=True
+                )
             _runtime = None
             _runtime_key = None
 
@@ -87,12 +105,15 @@ def start_pi_runtime(
             workspace_dir=workspace_dir,
             session_dir=session_dir,
             model=model,
+            thinking_level=thinking_level,
+            user_id=user_id,
         )
-        _runtime.start()
+        _runtime.start(thinking_level=thinking_level)
         _runtime_key = _normalize_runtime_key(
             workspace_dir,
             session_dir,
             model,
+            thinking_level=thinking_level,
         )
         return _runtime
 

@@ -1,0 +1,12 @@
+{
+  "listen_addr": "127.0.0.1:3334",
+  "relay_domain": "relay.example.com",
+  "data_dir": "/var/lib/syke-relay",
+  "public_dir": "/var/www/syke-public",
+  "allowlist_path": "/etc/syke-relay/allowlist.json",
+  "max_blob_bytes": 26214400,
+  "max_total_blob_bytes": 16106127360,
+  "default_blob_ttl_seconds": 2592000,
+  "max_event_content_bytes": 131072,
+  "event_retention_days": 30
+}

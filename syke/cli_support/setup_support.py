@@ -26,7 +26,6 @@ def setup_source_inventory() -> list[dict[str, object]]:
     sources: list[dict[str, object]] = []
     for desc in active_sources():
         files_found = 0
-        detected_paths: list[str] = []
         roots: list[str] = []
         latest_mtime: float | None = None
         if desc.discover is not None:
@@ -46,25 +45,22 @@ def setup_source_inventory() -> list[dict[str, object]]:
                                 mtime = None
                             if mtime is not None and (latest_mtime is None or mtime > latest_mtime):
                                 latest_mtime = mtime
-                            if len(detected_paths) < 3:
-                                detected_paths.append(str(match))
                     except OSError:
                         continue
 
-        sources.append(
-            {
-                "source": desc.source,
-                "format_cluster": desc.format_cluster,
-                "roots": roots,
-                "files_found": files_found,
-                "detected": files_found > 0,
-                "sample_paths": detected_paths,
-                "latest_mtime": latest_mtime,
-                "latest_seen": datetime.fromtimestamp(latest_mtime, UTC).isoformat()
-                if latest_mtime is not None
-                else None,
-            }
-        )
+        entry: dict[str, object] = {
+            "source": desc.source,
+            "format_cluster": desc.format_cluster,
+            "files_found": files_found,
+            "detected": files_found > 0,
+            "latest_mtime": latest_mtime,
+            "latest_seen": datetime.fromtimestamp(latest_mtime, UTC).isoformat()
+            if latest_mtime is not None
+            else None,
+        }
+        if files_found > 0:
+            entry["roots"] = roots
+        sources.append(entry)
 
     sources.sort(
         key=lambda item: (
@@ -76,7 +72,7 @@ def setup_source_inventory() -> list[dict[str, object]]:
     return sources
 
 
-def setup_provider_choices() -> list[dict[str, object]]:
+def setup_provider_choices(*, all_models: bool = False) -> list[dict[str, object]]:
     from syke.llm.env import evaluate_provider_readiness
     from syke.llm.pi_client import get_pi_provider_catalog
     from syke.pi_state import get_default_provider
@@ -86,8 +82,10 @@ def setup_provider_choices() -> list[dict[str, object]]:
     for entry in get_pi_provider_catalog():
         readiness = evaluate_provider_readiness(entry.id)
         label = entry.oauth_name or entry.id
-        choices.append(
-            {
+        is_configured = bool(readiness.ready or entry.id == active_provider)
+        if all_models or is_configured:
+            all_entry_models = list(entry.models)
+            entry_dict: dict[str, object] = {
                 "id": entry.id,
                 "label": label,
                 "ready": readiness.ready,
@@ -95,9 +93,29 @@ def setup_provider_choices() -> list[dict[str, object]]:
                 "active": entry.id == active_provider,
                 "oauth": entry.oauth,
                 "default_model": entry.default_model,
-                "models": list(entry.models),
+                "model_count": len(all_entry_models),
             }
-        )
+            if all_models or len(all_entry_models) <= 25:
+                entry_dict["models"] = all_entry_models
+            else:
+                preview = all_entry_models[:10]
+                if entry.default_model and entry.default_model not in preview:
+                    preview = [entry.default_model, *preview[:9]]
+                entry_dict["models"] = preview
+                entry_dict["models_truncated"] = True
+            choices.append(entry_dict)
+        else:
+            compact: dict[str, object] = {
+                "id": entry.id,
+                "ready": False,
+                "default_model": entry.default_model,
+                "model_count": len(entry.models),
+            }
+            if entry.oauth:
+                compact["oauth"] = True
+            if label != entry.id:
+                compact["label"] = label
+            choices.append(compact)
     return choices
 
 
@@ -227,14 +245,19 @@ def setup_daemon_viability_payload() -> dict[str, object]:
     }
 
 
-def build_setup_inspect_payload(*, user_id: str, cli_provider: str | None) -> dict[str, object]:
+def build_setup_inspect_payload(
+    *,
+    user_id: str,
+    cli_provider: str | None,
+    all_models: bool = False,
+) -> dict[str, object]:
     from syke.daemon.ipc import daemon_runtime_status
     from syke.runtime.macos_filesystem_access import macos_filesystem_access_status
     from syke.runtime.sandbox import sandbox_enabled, sandbox_read_paths
     from syke.source_selection import get_selected_sources
 
     provider = provider_payload(cli_provider)
-    providers = setup_provider_choices()
+    providers = setup_provider_choices(all_models=all_models)
     sources = setup_source_inventory()
     selected_sources = get_selected_sources(user_id)
     runtime = setup_runtime_payload()

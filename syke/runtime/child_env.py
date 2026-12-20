@@ -21,6 +21,17 @@ BASE_CHILD_ENV_KEYS = (
     "LANG",
     "LC_ALL",
     "SHELL",
+    "SYKE_USER",
+    # Windows system and profile variables needed by Node/Python child runtimes
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
 )
 TEMP_ENV_KEYS = ("TMPDIR", "TMP", "TEMP")
 PI_PASSTHROUGH_ENV_VAR = "SYKE_PI_PASSTHROUGH_ENV"
@@ -146,6 +157,39 @@ def child_temp_paths(*, extra_temp_dirs: tuple[str, ...] | None = None) -> list[
     return list(dict.fromkeys(resolved))
 
 
+def augmented_child_path(existing_path: str | None = None) -> str:
+    """Prepend Syke/Python bin dirs onto child PATH (cross-platform, deduplicated).
+
+    Service managers such as launchd and systemd often invoke the daemon with a
+    minimal PATH that strips user-installed CLIs (`syke`, Python venv scripts,
+    `~/.local/bin`, `~/.syke/bin`).
+    """
+    candidates: list[str] = []
+    if sys.executable:
+        try:
+            candidates.append(str(Path(sys.executable).resolve().parent))
+        except OSError:
+            candidates.append(str(Path(sys.executable).parent))
+    home = Path.home()
+    candidates.append(str((home / ".local" / "bin").expanduser()))
+    candidates.append(str((home / ".syke" / "bin").expanduser()))
+    if existing_path:
+        candidates.extend(existing_path.split(os.pathsep))
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        entry = raw.strip()
+        if not entry:
+            continue
+        key = os.path.normcase(os.path.normpath(entry))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(entry)
+    return os.pathsep.join(deduped)
+
+
 def build_child_process_env(
     runtime_env: Mapping[str, str] | None = None,
     *,
@@ -163,6 +207,7 @@ def build_child_process_env(
             env[key] = value
     if runtime_env:
         env.update(runtime_env)
+    env["PATH"] = augmented_child_path(env.get("PATH"))
     temp_source = {**os.environ, **(runtime_env or {})}
     env.update(normalized_temp_env(temp_source))
     return env

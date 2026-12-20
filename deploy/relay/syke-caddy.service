@@ -1,0 +1,54 @@
+[Unit]
+Description=Syke Relay Reverse Proxy (Caddy)
+After=network-online.target syke-relay.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=syke-caddy
+Group=syke-public
+
+Environment=XDG_DATA_HOME=/var/lib/syke-caddy
+Environment=XDG_CONFIG_HOME=/etc/syke-caddy
+EnvironmentFile=-/etc/syke-relay/caddy.env
+
+RuntimeDirectory=syke-caddy
+RuntimeDirectoryMode=0750
+
+ExecStart=/usr/bin/caddy run --environ --config /etc/syke-relay/Caddyfile --adapter caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/syke-relay/Caddyfile --adapter caddyfile --force
+
+Restart=always
+RestartSec=3s
+TimeoutStopSec=10s
+
+MemoryHigh=128M
+MemoryMax=192M
+MemorySwapMax=0
+CPUQuota=75%
+TasksMax=128
+LimitNOFILE=8192
+
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+
+ReadOnlyPaths=/etc/syke-relay /var/www/syke-public
+ReadWritePaths=/var/lib/syke-caddy /etc/syke-caddy /run/syke-caddy
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=syke-caddy
+
+[Install]
+WantedBy=multi-user.target

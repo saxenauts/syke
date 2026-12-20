@@ -86,7 +86,11 @@ def test_memex_header_states_the_hard_limit_once(
 ) -> None:
     update_memex(db, user_id, "## Active threads\n- Verify self-continuation")
     result = build_prompt(tmp_path, db=db, user_id=user_id, now=NOW, context="synthesis")
-    memex = result[result.index("# MEMEX") : result.index("# Operating notes")]
+    assert result.index("# Operating notes") < result.index("# MEMEX")
+    memex_end = (
+        result.index("# Live state") if "# Live state" in result else result.index("# This run")
+    )
+    memex = result[result.index("# MEMEX") : memex_end]
 
     assert "/ 2,000 tokens. That is a hard limit; the host rejects a run" in memex
     assert "not to advance a timestamp, mirror telemetry, or show activity" in memex

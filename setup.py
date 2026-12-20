@@ -10,7 +10,7 @@ _SHARD_SUFFIXES = (".calls", ".deps", ".impact")
 
 
 class build_py(_build_py):
-    """Ensure wheel builds are clean and exclude local trimmrog shard modules."""
+    """Ensure wheel builds are clean and exclude local analysis shard modules."""
 
     def run(self) -> None:
         build_lib = Path(self.build_lib)

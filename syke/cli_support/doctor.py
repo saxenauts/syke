@@ -71,9 +71,16 @@ def build_doctor_payload(
             provider=provider.id,
             source=source,
             base_url=provider_info.get("endpoint"),
+            **({} if provider_status.ready else {"fix_command": "syke setup auth status --json"}),
         )
     except (ValueError, RuntimeError) as exc:
-        _add_check("provider", "Provider", False, str(exc))
+        _add_check(
+            "provider",
+            "Provider",
+            False,
+            str(exc),
+            fix_command="syke setup auth status --json",
+        )
 
     if PI_BIN.exists():
         try:
@@ -130,14 +137,28 @@ def build_doctor_payload(
         else macos_filesystem_access_status()
     )
     if filesystem_access.get("applicable"):
+        fs_status = str(filesystem_access.get("status") or "not_checked")
+        if fs_status == "blocked":
+            fs_ok = False
+            fs_detail = cast(str, filesystem_access.get("detail") or "protected folders blocked")
+            fs_extra: dict[str, object] = {"fix_command": "syke trust doctor"}
+        elif fs_status in {"not_checked", "stale"}:
+            fs_ok = True
+            fs_detail = f"{fs_status} — re-verify in a local macOS terminal: syke trust doctor"
+            fs_extra = {"advisory": True}
+        else:
+            fs_ok = bool(filesystem_access.get("ok"))
+            fs_detail = cast(str, filesystem_access.get("detail") or "verified")
+            fs_extra = {}
         _add_check(
             "protected_folders",
             "Protected folders",
-            bool(filesystem_access.get("ok")),
-            cast(str, filesystem_access.get("detail") or "not checked"),
-            status=filesystem_access.get("status"),
+            fs_ok,
+            fs_detail,
+            status=fs_status,
             folders=filesystem_access.get("folders"),
             checked_at=filesystem_access.get("checked_at"),
+            **fs_extra,
         )
 
     syke_db_path = user_syke_db_path(user_id)
@@ -148,15 +169,16 @@ def build_doctor_payload(
         has_syke_db,
         str(syke_db_path) if has_syke_db else "not found — run 'syke setup'",
         path=str(syke_db_path),
+        **({} if has_syke_db else {"fix_command": "syke setup --agent"}),
     )
 
     daemon = daemon_payload()
     service = cast(dict[str, object], daemon.get("service") or {})
     daemon_running = bool(daemon.get("running"))
     daemon_ok = daemon_running and not bool(daemon.get("stale"))
-    detail = cast(str, daemon.get("detail") or "not running — run 'syke daemon start'")
+    detail = cast(str, daemon.get("detail") or "not running — run 'syke setup daemon start'")
     if not daemon_running and not service.get("scheduled_only") and not daemon.get("registered"):
-        detail = "not running — run 'syke daemon start'"
+        detail = "not running — run 'syke setup daemon start'"
     _add_check(
         "daemon",
         "Daemon",
@@ -166,6 +188,7 @@ def build_doctor_payload(
         state=daemon.get("state"),
         manager=daemon.get("manager"),
         service=service,
+        **({} if daemon_ok else {"fix_command": "syke setup daemon restart"}),
     )
 
     ipc = daemon_ipc_status(user_id)
@@ -217,6 +240,77 @@ def build_doctor_payload(
     except Exception as exc:
         _add_check("harness_access", "Harness access", False, f"check failed: {exc}")
 
+    # Skills & harness hooks drift audit
+    try:
+        from syke.distribution.context_files import _get_skill_content
+        from syke.distribution.hooks import audit_skills_and_hooks
+
+        skills_audit = audit_skills_and_hooks(_get_skill_content())
+        s_checks = cast(list[dict[str, object]], skills_audit.get("checks") or [])
+        if not s_checks:
+            _add_check("skills_hooks", "Skills & hooks", True, "no supported harnesses detected")
+        else:
+            passed = sum(1 for item in s_checks if item.get("ok"))
+            failing = [str(item.get("name")) for item in s_checks if not item.get("ok")]
+            s_ok = bool(skills_audit.get("ok"))
+            s_detail = (
+                f"{passed}/{len(s_checks)} harness checks OK"
+                if s_ok
+                else f"drift detected: {', '.join(failing)}"
+            )
+            extra_sk: dict[str, object] = {"checks": s_checks}
+            if not s_ok:
+                extra_sk["fix_command"] = "syke setup harnesses --fix"
+            _add_check("skills_hooks", "Skills & hooks", s_ok, s_detail, **extra_sk)
+    except Exception as exc:
+        _add_check(
+            "skills_hooks",
+            "Skills & hooks",
+            False,
+            f"audit failed: {exc}",
+            fix_command="syke setup harnesses --fix",
+        )
+
+    # Peer network mesh & outbox health (0 bytes if unpaired)
+    try:
+        from syke.net.devices import active_peer_pubkeys, load_devices_state
+        from syke.net.keys import load_network_config
+        from syke.net.outbox import NetOutboxDB
+
+        devices = load_devices_state()
+        active_peers = active_peer_pubkeys(devices)
+        net_cfg = load_network_config()
+        outbox = NetOutboxDB().snapshot_counts()
+        dead = int(outbox.get("dead_letter_outbox", 0))
+        pending = int(outbox.get("pending_outbox", 0))
+        if not active_peers:
+            _add_check(
+                "network_mesh",
+                "Network mesh",
+                True,
+                "dormant (0 paired peers, 0 bytes)",
+                sync_active=False,
+                paired_count=0,
+            )
+        else:
+            mesh_ok = dead == 0
+            mesh_detail = (
+                f"{len(active_peers)} paired peer(s) · relay {net_cfg.relay_url}"
+                + (f" · {pending} pending" if pending else "")
+                + (f" · {dead} dead-letter" if dead else "")
+            )
+            extra_mesh: dict[str, object] = {
+                "sync_active": True,
+                "paired_count": len(active_peers),
+                "relay_url": net_cfg.relay_url,
+                "outbox": outbox,
+            }
+            if not mesh_ok:
+                extra_mesh["fix_command"] = "syke peers sync"
+            _add_check("network_mesh", "Network mesh", mesh_ok, mesh_detail, **extra_mesh)
+    except Exception as exc:
+        _add_check("network_mesh", "Network mesh", False, f"mesh check failed: {exc}")
+
     if has_syke_db:
         db = get_db(user_id)
         try:
@@ -234,21 +328,41 @@ def build_doctor_payload(
             )
 
             sh = _syn_h(db, user_id)
+            syn_completed = sh.get("last_status") == "completed"
+            syn_ok = synthesis_assessment_is_healthy(sh["assessment"]) or syn_completed
+            syn_detail = (
+                f"{sh['last_run_ago']} ({sh['assessment']})"
+                if synthesis_assessment_is_healthy(sh["assessment"]) or not syn_completed
+                else f"{sh['last_run_ago']} (completed, quiet)"
+            )
+            syn_extra: dict[str, object] = {"assessment": sh["assessment"]}
+            if not syn_ok:
+                syn_extra["fix_command"] = "syke memex refresh"
             _add_check(
                 "synthesis",
                 "Synthesis",
-                synthesis_assessment_is_healthy(sh["assessment"]),
-                f"{sh['last_run_ago']} ({sh['assessment']})",
-                assessment=sh["assessment"],
+                syn_ok,
+                syn_detail,
+                **syn_extra,
             )
 
             mx = _memex_h(db, user_id)
+            mx_assessment = str(mx.get("assessment") or "unknown")
+            mx_ok = mx_assessment in ("fresh", "healthy", "ok", "quiet")
+            mx_detail = (
+                f"{mx['lines']} lines, last moved {mx['updated_ago']} (quiet)"
+                if mx_assessment == "quiet"
+                else f"{mx['lines']} lines, updated {mx['updated_ago']} ({mx_assessment})"
+            )
+            mx_extra: dict[str, object] = {"assessment": mx_assessment}
+            if not mx_ok:
+                mx_extra["fix_command"] = "syke memex refresh"
             _add_check(
                 "memex",
                 "Memex",
-                mx["assessment"] in ("fresh", "healthy", "ok"),
-                f"{mx['lines']} lines, updated {mx['updated_ago']} ({mx['assessment']})",
-                assessment=mx["assessment"],
+                mx_ok,
+                mx_detail,
+                **mx_extra,
             )
 
             ev = _evo_trends(db, user_id)
@@ -280,6 +394,9 @@ def render_doctor_payload(payload: dict[str, object]) -> None:
         base_url = provider_check.get("base_url")
         if isinstance(base_url, str) and base_url:
             console.print(f"         Base URL: {base_url}")
+        prov_fix = provider_check.get("fix_command")
+        if not provider_check.get("ok") and isinstance(prov_fix, str) and prov_fix:
+            console.print(f"         [dim]Fix: {prov_fix}[/dim]")
 
     for key in (
         "pi_runtime",
@@ -293,10 +410,15 @@ def render_doctor_payload(payload: dict[str, object]) -> None:
         "session_history",
         "file_logging",
         "harness_access",
+        "skills_hooks",
+        "network_mesh",
     ):
         check = checks.get(key)
         if check:
             print_check(cast(str, check["label"]), bool(check["ok"]), cast(str, check["detail"]))
+            fix_cmd = check.get("fix_command")
+            if not check.get("ok") and isinstance(fix_cmd, str) and fix_cmd:
+                console.print(f"         [dim]Fix: {fix_cmd}[/dim]")
 
     if payload.get("memories") is not None:
         console.print(f"  Memories: {payload['memories']}")
@@ -309,3 +431,6 @@ def render_doctor_payload(payload: dict[str, object]) -> None:
                     bool(check["ok"]),
                     cast(str, check["detail"]),
                 )
+                fix_cmd = check.get("fix_command")
+                if not check.get("ok") and isinstance(fix_cmd, str) and fix_cmd:
+                    console.print(f"         [dim]Fix: {fix_cmd}[/dim]")

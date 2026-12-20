@@ -1,0 +1,37 @@
+# Fly.io deploy for syke-relay (run from deploy/relay). See README.md, "Fly.io".
+#   fly launch --no-deploy --copy-config --name <your-app>
+#   fly volumes create syke_relay_data --size 1
+#   fly secrets set SYKE_OWNER_PUBKEYS=<hex from `syke setup relay id`> SYKE_RELAY_DOMAIN=<your-app>.fly.dev
+#   fly deploy
+app = "syke-relay-change-me"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  SYKE_DATA_DIR = "/data"
+  PORT = "3334"
+
+[mounts]
+  source = "syke_relay_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 3334
+  force_https = true
+  # Pairing and live sync hold WebSockets open; a stopped machine drops them.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

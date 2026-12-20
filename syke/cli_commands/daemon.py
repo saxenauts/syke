@@ -123,6 +123,8 @@ def daemon_stop(ctx: click.Context) -> None:
     pid = process.get("pid")
     if sys.platform == "darwin":
         registered = bool(launchd_metadata().get("registered"))
+    elif sys.platform == "win32":
+        registered = False
     else:
         registered = bool(systemd_metadata().get("registered"))
 
@@ -146,6 +148,87 @@ def daemon_stop(ctx: click.Context) -> None:
         raise SykeRuntimeException("Daemon stop did not complete cleanly.")
 
     console.print("[green]✓[/green] Daemon stopped.")
+
+
+@daemon.command("restart")
+@click.option(
+    "--interval",
+    type=int,
+    default=DAEMON_INTERVAL,
+    show_default=True,
+    help="Sync interval in seconds (used when starting a non-registered daemon)",
+)
+@click.option("--json", "use_json", is_flag=True, help="Output as JSON")
+@click.pass_context
+def daemon_restart(ctx: click.Context, interval: int, use_json: bool) -> None:
+    """Restart the background Syke service without breaking custom launchd wrappers."""
+    import os
+
+    from syke.cli_support.exit_codes import SykeRuntimeException
+    from syke.daemon.daemon import (
+        LAUNCHD_LABEL,
+        daemon_process_state,
+        install_and_start,
+        launchd_metadata,
+        stop_and_unload,
+    )
+
+    user_id = ctx.obj["user"]
+    method = "stop_start"
+
+    if sys.platform == "darwin" and bool(launchd_metadata().get("registered")):
+        uid = os.getuid()
+        kick = subprocess.run(
+            ["launchctl", "kickstart", "-k", f"gui/{uid}/{LAUNCHD_LABEL}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if kick.returncode == 0:
+            method = "launchctl_kickstart"
+        else:
+            stop_and_unload()
+            daemon_state.wait_for_daemon_shutdown(user_id)
+            install_and_start(user_id, interval)
+    else:
+        process = daemon_process_state()
+        if process.get("running"):
+            stop_and_unload()
+            daemon_state.wait_for_daemon_shutdown(user_id)
+        install_and_start(user_id, interval)
+
+    readiness = daemon_state.wait_for_daemon_startup(user_id)
+    ipc = cast(dict[str, object], readiness.get("ipc") or {})
+    ok = bool(readiness.get("running")) and bool(ipc.get("ok"))
+
+    if use_json:
+        click.echo(
+            json.dumps(
+                {
+                    "ok": ok,
+                    "user": user_id,
+                    "method": method,
+                    "pid": readiness.get("pid"),
+                    "running": bool(readiness.get("running")),
+                    "ipc": ipc,
+                },
+                indent=2,
+            )
+        )
+        if not ok:
+            ctx.exit(1)
+        return
+
+    if ok:
+        console.print(
+            f"[green]✓[/green] Daemon restarted (PID {readiness.get('pid')}, method: {method})."
+        )
+        return
+
+    detail = ipc.get("detail") or "daemon did not reach warm readiness"
+    console.print(f"[yellow]Daemon restart incomplete:[/yellow] {detail}")
+    raise SykeRuntimeException(f"Daemon restart incomplete: {detail}")
 
 
 @daemon.command("status")

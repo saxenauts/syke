@@ -20,7 +20,23 @@ PI_PACKAGE = "@earendil-works/pi-coding-agent"
 
 PI_PACKAGE_VERSION = "0.87.1"
 
+PI_MIN_VERSION = "0.87.1"
+
 PI_PACKAGE_SPEC = f"{PI_PACKAGE}@{PI_PACKAGE_VERSION}"
+
+_TARGET_VERSION_RE = re.compile(r"\A(?:latest|\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\Z")
+
+_REQUIRED_PI_EXPORTS = (
+    "SessionManager",
+    "SettingsManager",
+    "compact",
+    "createAgentSessionFromServices",
+    "createAgentSessionRuntime",
+    "createAgentSessionServices",
+    "getAgentDir",
+    "resolveCliModel",
+    "ModelRuntime",
+)
 
 PI_SCHEMA_PACKAGE = "typebox"
 
@@ -38,9 +54,15 @@ PI_PACKAGE_ROOT = PI_LOCAL_PREFIX / "node_modules" / "@earendil-works" / "pi-cod
 
 PI_CLI_JS = PI_PACKAGE_ROOT / "dist" / "cli.js"
 
+PI_BUNDLE_INDEX = PI_PACKAGE_ROOT / "dist" / "bundle" / "index.js"
+
 PI_TOOL_EXTENSION = PI_LOCAL_PREFIX / "syke-tools.mjs"
 
 PI_TOOL_EXTENSION_SOURCE = Path(__file__).resolve().parents[1] / "runtime" / "pi_tools.mjs"
+
+PI_HOST_SCRIPT = PI_LOCAL_PREFIX / "pi_host.mjs"
+
+PI_HOST_SOURCE = Path(__file__).resolve().parents[1] / "runtime" / "pi_host.mjs"
 
 _NODE_CANDIDATES = [
     Path("/opt/homebrew/bin/node"),
@@ -222,23 +244,40 @@ def _validate_pi_install(prefix: Path) -> None:
     dependencies = root_manifest.get("dependencies")
     if not isinstance(dependencies, dict):
         raise RuntimeError(f"Pi runtime dependencies are missing at {prefix / 'package.json'}")
-    expected_dependencies = {
-        PI_PACKAGE: PI_PACKAGE_VERSION,
-        PI_SCHEMA_PACKAGE: PI_SCHEMA_VERSION,
-    }
-    for package, expected_version in expected_dependencies.items():
-        if dependencies.get(package) != expected_version:
+    for package in (PI_PACKAGE, PI_SCHEMA_PACKAGE):
+        dep_spec = dependencies.get(package)
+        if not isinstance(dep_spec, str) or not dep_spec.strip():
             raise RuntimeError(
-                f"Pi runtime must pin {package} at {expected_version}; "
-                f"found {dependencies.get(package)!r}"
+                f"Pi runtime dependency {package} is missing in {prefix / 'package.json'}"
             )
 
-        manifest = _read_package_manifest(_package_path(prefix, package))
-        if manifest.get("name") != package or manifest.get("version") != expected_version:
-            raise RuntimeError(
-                f"Pi runtime package {package} must be {expected_version}; "
-                f"found {manifest.get('name')!r} {manifest.get('version')!r}"
-            )
+    pi_manifest = _read_package_manifest(_package_path(prefix, PI_PACKAGE))
+    pi_version = pi_manifest.get("version")
+    installed_tuple = _version_tuple(pi_version) if isinstance(pi_version, str) else None
+    min_tuple = _version_tuple(PI_MIN_VERSION)
+    if (
+        pi_manifest.get("name") != PI_PACKAGE
+        or installed_tuple is None
+        or min_tuple is None
+        or installed_tuple < min_tuple
+    ):
+        raise RuntimeError(
+            f"Pi runtime package {PI_PACKAGE} must be >= {PI_MIN_VERSION} "
+            f"(minimum floor at {PI_MIN_VERSION}); "
+            f"found {pi_manifest.get('name')!r} {pi_version!r}"
+        )
+
+    schema_manifest = _read_package_manifest(_package_path(prefix, PI_SCHEMA_PACKAGE))
+    schema_version = schema_manifest.get("version")
+    if (
+        schema_manifest.get("name") != PI_SCHEMA_PACKAGE
+        or not isinstance(schema_version, str)
+        or not schema_version.strip()
+    ):
+        raise RuntimeError(
+            f"Pi runtime package {PI_SCHEMA_PACKAGE} is invalid; "
+            f"found {schema_manifest.get('name')!r} {schema_version!r}"
+        )
 
     cli = _package_path(prefix, PI_PACKAGE) / "dist" / "cli.js"
     if not cli.is_file():
@@ -254,11 +293,473 @@ def _installed_pi_version(prefix: Path) -> str | None:
     return version if manifest.get("name") == PI_PACKAGE and isinstance(version, str) else None
 
 
+def get_installed_pi_version() -> str | None:
+    """Return the currently installed Pi package version, or None if absent."""
+    return _installed_pi_version(PI_LOCAL_PREFIX)
+
+
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
     match = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:$|[-+])", version)
     if match is None:
         return None
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _build_npm_env(node_bin: Path | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    resolved_node = node_bin
+    if resolved_node is None:
+        try:
+            resolved_node = ensure_node_binary()
+        except RuntimeError:
+            resolved_node = None
+    path_parts: list[str] = []
+    if resolved_node is not None:
+        path_parts.append(str(resolved_node.parent))
+        try:
+            real_parent = str(resolved_node.resolve().parent)
+            if real_parent not in path_parts:
+                path_parts.append(real_parent)
+        except OSError:
+            pass
+    existing_path = env.get("PATH", "")
+    if existing_path:
+        path_parts.append(existing_path)
+    if path_parts:
+        env["PATH"] = os.pathsep.join(path_parts)
+    return env
+
+
+def check_pi_updates(*, timeout_s: float = 10.0) -> dict[str, Any]:
+    """Query npm for the latest published Pi release and compare against installed."""
+    installed = get_installed_pi_version()
+    try:
+        npm = _resolve_npm_binary()
+    except (RuntimeError, OSError) as exc:
+        return {
+            "ok": False,
+            "installed": installed,
+            "latest": None,
+            "update_available": False,
+            "dist_tags": {},
+            "error": str(exc),
+        }
+
+    try:
+        result = subprocess.run(
+            [npm, "view", PI_PACKAGE, "version", "dist-tags", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=_build_npm_env(),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "installed": installed,
+            "latest": None,
+            "update_available": False,
+            "dist_tags": {},
+            "error": str(exc)[:500],
+        }
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
+        return {
+            "ok": False,
+            "installed": installed,
+            "latest": None,
+            "update_available": False,
+            "dist_tags": {},
+            "error": detail[:500],
+        }
+
+    try:
+        raw = json.loads(result.stdout or "")
+    except json.JSONDecodeError as exc:
+        return {
+            "ok": False,
+            "installed": installed,
+            "latest": None,
+            "update_available": False,
+            "dist_tags": {},
+            "error": f"Invalid npm view JSON: {exc}",
+        }
+
+    dist_tags: dict[str, str] = {}
+    latest: str | None = None
+    if isinstance(raw, dict):
+        raw_tags = raw.get("dist-tags")
+        if isinstance(raw_tags, dict):
+            dist_tags = {
+                str(k): str(v)
+                for k, v in raw_tags.items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+        raw_version = raw.get("version")
+        latest = dist_tags.get("latest") or (
+            raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else None
+        )
+    elif isinstance(raw, str) and raw.strip():
+        latest = raw.strip()
+        dist_tags = {"latest": latest}
+    else:
+        return {
+            "ok": False,
+            "installed": installed,
+            "latest": None,
+            "update_available": False,
+            "dist_tags": {},
+            "error": "Unexpected npm view output format",
+        }
+
+    installed_tuple = _version_tuple(installed) if installed else None
+    latest_tuple = _version_tuple(latest) if latest else None
+    update_available = bool(
+        latest_tuple is not None and installed_tuple is not None and latest_tuple > installed_tuple
+    )
+    return {
+        "ok": True,
+        "installed": installed,
+        "latest": latest,
+        "update_available": update_available,
+        "dist_tags": dist_tags,
+        "error": None,
+    }
+
+
+def _smoke_test_staged_pi(staging: Path, node_bin: Path) -> tuple[bool, str]:
+    """Validate a staged Pi prefix before swapping it into PI_LOCAL_PREFIX."""
+    try:
+        _validate_pi_install(staging)
+    except RuntimeError as exc:
+        return False, str(exc)
+
+    staging_pkg_root = _package_path(staging, PI_PACKAGE)
+    staging_cli_js = staging_pkg_root / "dist" / "cli.js"
+    try:
+        ver_result = subprocess.run(
+            [str(node_bin), str(staging_cli_js), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            cwd=str(staging),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Staged Pi --version failed: {exc}"
+
+    if ver_result.returncode != 0:
+        detail = (ver_result.stderr or ver_result.stdout or f"exit {ver_result.returncode}").strip()
+        return False, f"Staged Pi --version failed: {detail[:300]}"
+
+    try:
+        if PI_TOOL_EXTENSION_SOURCE.is_file():
+            (staging / PI_TOOL_EXTENSION.name).write_bytes(PI_TOOL_EXTENSION_SOURCE.read_bytes())
+        if PI_HOST_SOURCE.is_file():
+            (staging / PI_HOST_SCRIPT.name).write_bytes(PI_HOST_SOURCE.read_bytes())
+    except OSError as exc:
+        return False, f"Failed to stage Syke Pi host files: {exc}"
+
+    required_json = json.dumps(list(_REQUIRED_PI_EXPORTS))
+    smoke_script = f"""
+import fs from "node:fs";
+import path from "node:path";
+import {{ pathToFileURL }} from "node:url";
+
+const pkgRoot = path.resolve("./node_modules/@earendil-works/pi-coding-agent");
+const bundlePath = path.join(pkgRoot, "dist/bundle/index.js");
+const entryPath = fs.existsSync(bundlePath)
+  ? bundlePath
+  : path.join(pkgRoot, "dist/index.js");
+if (!fs.existsSync(entryPath)) {{
+  throw new Error(`Pi ESM entrypoint not found at ${{entryPath}}`);
+}}
+const mod = await import(pathToFileURL(entryPath).href);
+const required = {required_json};
+const missing = required.filter((name) => mod[name] === undefined);
+if (missing.length > 0) {{
+  throw new Error(`Missing required Pi exports: ${{missing.join(", ")}}`);
+}}
+const runtime = await mod.ModelRuntime.create({{
+  allowModelNetwork: false,
+  refreshOnCreate: false,
+}});
+if (!runtime || typeof runtime.getModels !== "function") {{
+  throw new Error("ModelRuntime.create did not return a valid runtime");
+}}
+process.stdout.write("OK\\n");
+"""
+
+    with tempfile.TemporaryDirectory(prefix="syke-pi-smoke-agent-") as smoke_agent_dir:
+        smoke_env = dict(os.environ)
+        smoke_env["PI_CODING_AGENT_DIR"] = smoke_agent_dir
+        try:
+            esm_result = subprocess.run(
+                [str(node_bin), "--input-type=module", "-e", smoke_script],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                cwd=str(staging),
+                env=smoke_env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"Staged Pi ESM smoke check failed: {exc}"
+
+    if esm_result.returncode != 0:
+        detail = (esm_result.stderr or esm_result.stdout or f"exit {esm_result.returncode}").strip()
+        return False, f"Staged Pi ESM smoke check failed: {detail[:400]}"
+    return True, "ok"
+
+
+def _query_pi_typebox_version(
+    npm: str,
+    resolved_version: str,
+    *,
+    env: dict[str, str],
+    timeout_s: float = 15.0,
+) -> str:
+    """Query npm for the typebox dependency version matching the target Pi release."""
+    try:
+        result = subprocess.run(
+            [npm, "view", f"{PI_PACKAGE}@{resolved_version}", "dependencies.typebox", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return PI_SCHEMA_VERSION
+
+    if result.returncode != 0 or not result.stdout.strip():
+        return PI_SCHEMA_VERSION
+
+    try:
+        raw = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return PI_SCHEMA_VERSION
+
+    if isinstance(raw, str):
+        candidate = raw.strip().lstrip("^~")
+        if re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", candidate):
+            return candidate
+    return PI_SCHEMA_VERSION
+
+
+def _invalidate_caches_and_pools() -> None:
+    try:
+        from syke.llm.pi_catalog import invalidate_pi_catalog_cache
+
+        invalidate_pi_catalog_cache()
+    except Exception:
+        logger.debug("Catalog cache invalidation skipped after Pi upgrade", exc_info=True)
+    try:
+        from syke.runtime.pool import get_runtime_pools
+
+        get_runtime_pools().evict_idle_all()
+    except Exception:
+        logger.debug("Idle pool eviction skipped after Pi upgrade", exc_info=True)
+
+
+def upgrade_pi_runtime(target_version: str = "latest") -> dict[str, Any]:
+    """Stage, smoke-test, and atomically upgrade Syke's local Pi runtime."""
+    prev = get_installed_pi_version()
+    if not isinstance(target_version, str):
+        err = f"Invalid Pi version spec: {target_version!r}"
+        return {
+            "ok": False,
+            "previous_version": prev,
+            "version": prev,
+            "rolled_back": False,
+            "message": err,
+            "error": err,
+        }
+
+    clean_target = target_version.strip(" \t")
+    if (
+        "\n" in target_version
+        or "\r" in target_version
+        or not _TARGET_VERSION_RE.match(clean_target)
+    ):
+        err = f"Invalid Pi version spec: {target_version!r}"
+        return {
+            "ok": False,
+            "previous_version": prev,
+            "version": prev,
+            "rolled_back": False,
+            "message": err,
+            "error": err,
+        }
+
+    min_tuple = _version_tuple(PI_MIN_VERSION)
+    if clean_target != "latest":
+        target_tuple = _version_tuple(clean_target)
+        if target_tuple is None or (min_tuple is not None and target_tuple < min_tuple):
+            err = f"Pi version {clean_target} is below minimum supported version {PI_MIN_VERSION}"
+            return {
+                "ok": False,
+                "previous_version": prev,
+                "version": prev,
+                "rolled_back": False,
+                "message": err,
+                "error": err,
+            }
+
+    try:
+        node_bin = ensure_node_binary()
+        npm = _resolve_npm_binary()
+    except (RuntimeError, OSError) as exc:
+        err = str(exc)[:500]
+        return {
+            "ok": False,
+            "previous_version": prev,
+            "version": prev,
+            "rolled_back": False,
+            "message": err,
+            "error": err,
+        }
+
+    resolved_version = clean_target
+    if clean_target == "latest":
+        updates = check_pi_updates(timeout_s=15.0)
+        latest = updates.get("latest") if updates.get("ok") else None
+        if isinstance(latest, str) and _TARGET_VERSION_RE.match(latest) and latest != "latest":
+            latest_tuple = _version_tuple(latest)
+            if latest_tuple is not None and min_tuple is not None and latest_tuple < min_tuple:
+                err = f"Latest Pi version {latest} is below minimum supported {PI_MIN_VERSION}"
+                return {
+                    "ok": False,
+                    "previous_version": prev,
+                    "version": prev,
+                    "rolled_back": False,
+                    "message": err,
+                    "error": err,
+                }
+            resolved_version = latest
+
+    install_env = _build_npm_env(node_bin)
+    typebox_version = _query_pi_typebox_version(npm, resolved_version, env=install_env)
+
+    PI_LOCAL_PREFIX.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(
+        tempfile.mkdtemp(
+            prefix=f".{PI_LOCAL_PREFIX.name}.staging-",
+            dir=PI_LOCAL_PREFIX.parent,
+        )
+    )
+    backup = PI_LOCAL_PREFIX.with_name(
+        f".{PI_LOCAL_PREFIX.name}.backup-{os.getpid()}-{time.time_ns()}"
+    )
+
+    try:
+        try:
+            result = subprocess.run(
+                [
+                    npm,
+                    "install",
+                    "--prefix",
+                    str(staging),
+                    "--save-exact",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                    f"{PI_PACKAGE}@{resolved_version}",
+                    f"{PI_SCHEMA_PACKAGE}@{typebox_version}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                env=install_env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            err = f"Failed to install Pi runtime: {exc}"[:500]
+            return {
+                "ok": False,
+                "previous_version": prev,
+                "version": prev,
+                "rolled_back": False,
+                "message": err,
+                "error": err,
+            }
+
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()[:500]
+            err = f"Failed to install Pi runtime: {detail}"
+            return {
+                "ok": False,
+                "previous_version": prev,
+                "version": prev,
+                "rolled_back": False,
+                "message": err,
+                "error": err,
+            }
+
+        smoke_ok, smoke_detail = _smoke_test_staged_pi(staging, node_bin)
+        if not smoke_ok:
+            return {
+                "ok": False,
+                "previous_version": prev,
+                "version": prev,
+                "rolled_back": False,
+                "message": f"Staged Pi smoke test failed; kept {prev or 'existing runtime'}",
+                "error": smoke_detail,
+            }
+
+        had_existing = PI_LOCAL_PREFIX.exists() or PI_LOCAL_PREFIX.is_symlink()
+        swapped = False
+        try:
+            if had_existing:
+                PI_LOCAL_PREFIX.rename(backup)
+            staging.rename(PI_LOCAL_PREFIX)
+            swapped = True
+            _validate_pi_install(PI_LOCAL_PREFIX)
+            _write_pi_launcher(node_bin)
+            if PI_TOOL_EXTENSION_SOURCE.is_file():
+                _install_pi_tool_extension()
+            if PI_HOST_SOURCE.is_file() and PI_BUNDLE_INDEX.is_file():
+                _install_pi_host()
+        except Exception as exc:
+            rolled_back = False
+            if swapped or (had_existing and (backup.exists() or backup.is_symlink())):
+                try:
+                    _remove_install_path(PI_LOCAL_PREFIX)
+                    if had_existing and (backup.exists() or backup.is_symlink()):
+                        backup.rename(PI_LOCAL_PREFIX)
+                        rolled_back = True
+                except Exception:
+                    logger.exception("Failed to roll back Pi runtime after upgrade failure")
+            current_ver = get_installed_pi_version() if rolled_back else prev
+            return {
+                "ok": False,
+                "previous_version": prev,
+                "version": current_ver,
+                "rolled_back": rolled_back,
+                "message": (
+                    f"Pi upgrade failed and rolled back to {prev or 'previous runtime'}"
+                    if rolled_back
+                    else f"Pi upgrade failed: {exc}"
+                ),
+                "error": str(exc)[:500],
+            }
+        else:
+            _remove_install_path(backup)
+
+        new_ver = get_installed_pi_version() or resolved_version
+        _invalidate_caches_and_pools()
+        return {
+            "ok": True,
+            "previous_version": prev,
+            "version": new_ver,
+            "rolled_back": False,
+            "message": f"Upgraded Pi {prev or 'none'} → {new_ver}",
+            "error": None,
+        }
+    finally:
+        _remove_install_path(staging)
 
 
 def _remove_install_path(path: Path) -> None:
@@ -356,6 +857,23 @@ def _install_pi_tool_extension() -> Path:
     if not PI_TOOL_EXTENSION.exists() or PI_TOOL_EXTENSION.read_bytes() != source:
         PI_TOOL_EXTENSION.write_bytes(source)
     return PI_TOOL_EXTENSION
+
+
+def _install_pi_host() -> tuple[Path, Path] | None:
+    """Install Syke's bundled Pi host beside Pi when the pre-bundled ESM bundle exists.
+
+    Returns ``(node_bin, host_script)`` when bundled Pi host launch is available,
+    or ``None`` if the environment does not have ``dist/bundle/index.js``.
+    """
+    if not PI_HOST_SOURCE.is_file() or not PI_BUNDLE_INDEX.is_file():
+        return None
+    node_bin = ensure_node_binary()
+    _install_pi_tool_extension()
+    PI_LOCAL_PREFIX.mkdir(parents=True, exist_ok=True)
+    source = PI_HOST_SOURCE.read_bytes()
+    if not PI_HOST_SCRIPT.exists() or PI_HOST_SCRIPT.read_bytes() != source:
+        PI_HOST_SCRIPT.write_bytes(source)
+    return node_bin, PI_HOST_SCRIPT
 
 
 def resolve_pi_binary() -> str:

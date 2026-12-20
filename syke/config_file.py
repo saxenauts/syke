@@ -39,22 +39,29 @@ class DaemonConfig:
 
 @dataclass(frozen=True)
 class AskConfig:
+    thinking_level: str = "high"
     timeout: int = 600
+    interactive_timeout: int = 120
     max_parallel: int = 8
+
+
+DEFAULT_SKILLS_DIRS: tuple[str, ...] = (
+    "~/.agents/skills",
+    "~/.pi/agent/skills",
+    "~/.claude/skills",
+    "~/.gemini/config/plugins/syke/skills",
+    "~/.gemini/antigravity-cli/skills",  # skipped automatically when plugins/syke/ is installed
+    "~/.hermes/skills",
+    "~/.codex/skills",
+    "~/.cursor/skills",
+    "~/.config/opencode/skills",
+)
 
 
 @dataclass(frozen=True)
 class DistributionPathsConfig:
-    skills_dirs: tuple[str, ...] = (
-        "~/.agents/skills",
-        "~/.pi/agent/skills",
-        "~/.claude/skills",
-        "~/.gemini/antigravity-cli/skills",
-        "~/.hermes/skills",
-        "~/.codex/skills",
-        "~/.cursor/skills",
-        "~/.config/opencode/skills",
-    )
+    skills_dirs: tuple[str, ...] = DEFAULT_SKILLS_DIRS
+    extra_skills_dirs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -90,6 +97,8 @@ def expand_path(p: str) -> Path:
 
 
 def _matches_type(value: object, expected: object) -> bool:
+    if expected is bool:
+        return type(value) is bool
     if expected is int:
         return type(value) is int
     if expected is str:
@@ -113,7 +122,7 @@ def _build_nested(cls: Any, raw: dict[str, Any]) -> Any:
         if isinstance(value, dict) and hasattr(field_type, "__dataclass_fields__"):
             kwargs[py_key] = _build_nested(field_type, value)
             continue
-        if py_key == "skills_dirs" and isinstance(value, list):
+        if py_key in {"skills_dirs", "extra_skills_dirs"} and isinstance(value, list):
             value = tuple(value)
         if not _matches_type(value, field_type):
             raise ValueError(f"{cls.__name__}.{py_key} has the wrong type")
@@ -156,6 +165,7 @@ def _build_config(raw: dict[str, Any]) -> SykeConfig:
         "synthesis.first_run_timeout": config.synthesis.first_run_timeout,
         "daemon.interval": config.daemon.interval,
         "ask.timeout": config.ask.timeout,
+        "ask.interactive_timeout": config.ask.interactive_timeout,
     }
     invalid_positive = [name for name, value in positive_values.items() if value <= 0]
     if invalid_positive:
@@ -165,6 +175,10 @@ def _build_config(raw: dict[str, Any]) -> SykeConfig:
     if config.synthesis.thinking_level not in THINKING_LEVELS:
         raise ValueError(
             "config.toml synthesis.thinking_level must be one of " + ", ".join(THINKING_LEVELS)
+        )
+    if config.ask.thinking_level not in THINKING_LEVELS:
+        raise ValueError(
+            "config.toml ask.thinking_level must be one of " + ", ".join(THINKING_LEVELS)
         )
     return config
 
@@ -242,8 +256,10 @@ interval = 900           # seconds between sync cycles
 
 # ── Ask agent (syke ask "question") ─────────────────────────────────────────
 [ask]
-timeout = 600            # seconds
-max_parallel = 8         # max daemon-owned temporary ask workers (0 = unlimited)
+thinking_level = "high"       # off|minimal|low|medium|high|xhigh|max (Pi clamps per provider)
+timeout = 600                 # seconds (one-shot CLI / batch asks)
+interactive_timeout = 120     # seconds (interactive web/phone chat turns)
+max_parallel = 8              # max daemon-owned temporary ask workers (0 = unlimited)
 
 # ── Capability installation paths ──────────────────────────────────────────
 [paths.distribution]
@@ -251,10 +267,12 @@ skills_dirs = [
     "~/.agents/skills",
     "~/.pi/agent/skills",
     "~/.claude/skills",
+    "~/.gemini/config/plugins/syke/skills",
     "~/.gemini/antigravity-cli/skills",
     "~/.hermes/skills",
     "~/.codex/skills",
     "~/.cursor/skills",
     "~/.config/opencode/skills",
 ]
+extra_skills_dirs = []        # optional additional skill directories
 """

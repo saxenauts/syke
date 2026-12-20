@@ -158,7 +158,7 @@ def choose_provider_interactive(choices: list[dict[str, object]]) -> FlowChoice:
     entries: list[str] = []
     for item in choices:
         pid = str(item["id"])
-        label = str(item["label"])
+        label = str(item.get("label") or pid)
         if item["id"] == current_active and item["ready"]:
             entries.append(f"{pid:<24} {label}  (active)")
         elif item["ready"]:
@@ -360,7 +360,8 @@ def resolve_activation_model(provider_id: str, *, explicit_model: str | None = N
         return current_default_model
 
     raise SykeAuthException(
-        f"No model is configured for {provider_id}. Choose one first with setup or `syke auth set`."
+        f"No model is configured for {provider_id}. "
+        "Choose one first with setup or `syke setup auth set`."
     )
 
 
@@ -413,9 +414,9 @@ def verify_provider_activation(provider_id: str, model_id: str) -> str:
     if not ok:
         if _REJECTED_CREDENTIAL_STATUS.search(detail):
             replace = (
-                f"syke auth login {provider_id} --use"
+                f"syke setup auth login {provider_id} --use"
                 if _uses_oauth(provider_id)
-                else f"syke auth set {provider_id} --api-key <new-key> --use"
+                else f"syke setup auth set {provider_id} --api-key <new-key> --use"
             )
             raise SykeAuthException(
                 f"{provider_id} rejected its credential. Pi probe failed for "

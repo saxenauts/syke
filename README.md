@@ -5,195 +5,144 @@
 [![CI](https://github.com/saxenauts/syke/actions/workflows/ci.yml/badge.svg)](https://github.com/saxenauts/syke/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 
-Syke is a local memory agent that works with your other AI agents.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/syke-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/syke-light.png">
+  <img alt="Syke — ambient always-on, self-learning harness across your machines" src="docs/syke-light.png">
+</picture>
 
-![Syke workflow — local synthesis cycle, ask / record interfaces, distribution to harnesses](docs/syke.png)
+**AI memory should be an agent.** Syke is an ambient, always-on harness that learns its own job.
 
-It runs in the background as an ambient agent, keeps up with your work
-across supported local harnesses and concurrent sessions, and serves a coherent
-memory for other agents to rely on.
+One continuous agent runs on each of your computers. It reads what your coding agents do, keeps a current map of your work and answers when you or any agent asks. What it rewrites about itself is plain text — `OPERATING.md` and `skills/`, never model weights. Runtime changes wait for your 1-tap approval.
 
-It reads your local agent activity and maintains a coherent timeline of objects,
-intent, and progress in prose. It serves a projection as `MEMEX.md` plus a CLI
-interface.
+Yes, it gives your agents memory across harnesses. Work started in Claude Code continues in Codex without you explaining it again. It now does much more. Threads stream live and take steering mid-turn. Long investigations go to parallel background workers. Syke writes its own `skills/`, switches models, clusters and Pi versions from chat with one tap, keeps local encrypted pages and reaches your other machines and your phone through an own-device encrypted mesh.
 
-Your agents use `syke ask`, `syke record`, and `syke memex` in their workflow.
-As a self-maintaining memory agent, Syke adapts by revising its own durable
-memory state over time. It can also act as a sidekick for debugging,
-brainstorming, and research alongside your primary coding agents.
+## Step 1 — Start on this computer
 
-Syke is deliberately experimental and incomplete. It does not try to reproduce
-every feature in established memory products, and pre-1.0 releases may make
-intentional compatibility breaks. The runtime is exercised across multiple
-memory environments as ongoing research into self-learning systems.
-
-## Install
+No account, no server, no relay.
 
 ```bash
-pipx install syke
-syke setup
+uv tool install syke     # or: pipx install syke
+syke setup               # find harnesses, sign in to a model, start the background service
+syke setup web --open    # local web UI at 127.0.0.1:8765
 ```
 
-Alternative:
+For the latest `main` instead of the PyPI release, run `uv tool install git+https://github.com/saxenauts/syke.git`.
+
+Syke works out of the box with your own provider — a subscription login, an API key or a local Ollama or vLLM server. [Providers](docs/PROVIDERS.md) lists them all. The network layer opens zero sockets until you pair a device or save a page.
+
+**Let your coding agent install it.** Paste this into Claude Code, Codex or any terminal agent:
+
+```text
+Install or upgrade Syke from https://github.com/saxenauts/syke with `uv` using Python 3.12+.
+Run `syke setup --agent` and follow its JSON `status` and `next_steps`.
+Setup is complete only after Syke's background service is running.
+If provider login is needed, present `provider_choices` and run the selected
+`auth_options` command; Pi opens the browser or shows a device code.
+Never ask me for API keys in chat.
+```
+
+**Wire up your agents.** `syke setup harnesses --fix` installs the Syke skill, plus session hooks where the harness supports them. Your agents then read the MEMEX and call `syke ask` and `syke record` themselves.
+
+**Use the web UI.** Ask threads stream, keep their history and take a follow-up while Syke is still working. Graph shows memory, past runs and every `MEMEX.md` change.
+
+## Step 2 — For the nerds: your own encrypted relay
+
+Add your phone and your other machines. Every device talks through a blind relay that carries NIP-59 gift-wrapped ciphertext — it routes envelopes it can't open.
+
+Zero SSH. Zero open inbound ports. Zero merged databases.
+
+- **Every device dials out.** Outbound HTTPS and WebSocket only, so there is no VPN, no port forwarding and no shell access to any machine.
+- **Each machine keeps its own `syke.db`.** Peers swap short notes about their work. Syke keeps those apart from its own memory and never merges another machine's database.
+- **Asks travel.** `syke ask --on <peer> "what is the build doing?"` runs on that machine and streams back. A sleeping machine queues the question instead of hanging.
+- **Walls hold.** A `--local` Space never leaves its machine — not to peers, not to the relay, not through `syke record --share`.
+
+The default relay at `relay.mysyke.com` accepts only allowlisted keys. It is not an open public relay. Run your own in three commands:
 
 ```bash
-uv tool install syke
-syke setup
+syke setup relay id                              # print the owner key your relay should allow
+docker compose up -d                             # on your server, in deploy/relay/, with that key in .env
+syke setup relay use https://relay.example.com   # point each machine at it
 ```
 
-`syke setup` is interactive. It inspects your machine for active harnesses and
-uses Pi agent core for auth and runtime.
+`syke setup relay check` confirms the relay answers and accepts this machine's key. [`deploy/relay/README.md`](deploy/relay/README.md) covers Fly.io and bare metal.
 
-### Install with an agent
-
-Give a terminal agent this repository URL and say:
-
-> Install or upgrade Syke from this repository with `uv` using Python 3.12+.
-> Run `syke setup --agent` and follow its JSON `status` and `next_steps`.
-> Setup is complete only after Syke's background service is running.
-> If provider login is needed, present `provider_choices` and run the selected
-> `auth_options` command; Pi opens the browser or shows a device code.
-
-The installing agent does not need to be one of Syke's observed sources.
-
-## First Run
-
-The normal flow is simple:
+Then pair. You scan once and confirm a 6-digit code on both screens.
 
 ```bash
-syke setup
+syke peers pair --browser       # QR code for your phone, tablet or a browser
+syke peers pair                 # invite code for another computer
+syke peers join <sp2_invite>    # run on the other computer
 ```
 
-Setup walks through:
+Add the phone page to your Home Screen. From there you can ask, read your pages and approve the changes Syke proposes. `syke page save ./report.html` keeps the file where it is and gives you a link that opens full-screen on every paired device. Edit the file and the same link updates.
 
-- provider/auth setup
-- local harness detection
-- source selection
-- workspace initialization at `~/.syke/`
-- background service setup
-- macOS access checks for Desktop, Documents, and Downloads
-- first memory synthesis
+## How it works
 
-On macOS, setup performs those three checks through the installed background
-Syke process. macOS may ask for access one folder at a time. Choose Allow for
-the folders you want Syke to observe. Other normal folders under your home
-directory do not need this step.
+A wake has no one waiting. An ask has a caller waiting.
 
-After setup, keep working. The first synthesis can take a few minutes depending
-on how much local history Syke finds. The timeline explains what is happening
-instead of leaving you with an empty screen.
+**Wakes.** Every 15 minutes the background service starts a wake. Syke reads new activity from your harnesses in place, then updates its memory, its map and its own notes. The host checks the result and commits it in one step — or rolls `syke.db` back to the last good state.
 
-Once memory starts landing:
+**Asks.** An agent, the web UI or your phone asks and waits. Syke answers from memory and follows pointers back to the source when a claim needs checking. Notes saved with `syke record` show up in asks at once and fold into memory on the next wake.
+
+Everything lives in `~/.syke/workspace/` on that machine.
+
+| File | What it holds |
+|---|---|
+| `syke.db` | The memory graph. Free-form memories, links between them and full-text search, all in SQLite. |
+| `MEMEX.md` | A map of current work, capped at 2,000 tokens. Agents read it first. |
+| `OPERATING.md` | Syke's notes on how to do its own job. Every run sees them. |
+| `skills/` | Tools Syke wrote for itself. They load into every run. |
+
+Syke learns from asks, its past runs, its failures and the steps it keeps repeating. Lessons go to `OPERATING.md`. Tools it will need again go to `skills/`. Both survive a memory rollback, and a decision made in chat reaches memory on the next wake without anyone recording it. Switching models, upgrading the runtime, sharing a page beyond your devices — those wait for you.
+
+## Under the hood
+
+**The harness**
+
+- **Reads 9 harnesses in place.** Prose Markdown adapters tell Syke where each harness keeps its history and how to read it. No brittle parsers, no transcript copies. Memory is SQLite + FTS5 — no embeddings.
+- **Learns its own job, safely.** `OPERATING.md` and self-authored `skills/` load into every run, and a new skill reloads the warm pools before the next turn. A failed wake rolls `syke.db` back cleanly.
+- **Built for live interaction.** 4 bounded warm Pi pools keep chat apart from wakes. Threads persist and stream over SSE with replay, take steering mid-turn and hand long jobs to background workers.
+
+**The boundaries**
+
+- **Real OS sandboxes.** Model tools run in `seatbelt` on macOS, `bwrap` on Linux and a fail-closed `restricted_js` elsewhere. Credentials, `.env` files and Syke's control sockets stay out of reach. `--local` Spaces never cross the network.
+- **Own-device encrypted mesh.** [`syke.protocol.v2`](docs/PROTOCOL.md) is dedicated to the public domain under CC0-1.0 and runs on NIP-59 gift wraps and Blossom blobs. One QR scan and a 6-digit code pair a device. No machine merges another's `syke.db`.
+- **1-tap runtime control from chat.** Syke discovers models live from each provider's `/models` and upgrades its unpinned Pi (`>= 0.87.1`) on your approval. Model and provider changes pass a 35-second canary or roll back byte-for-byte; Pi upgrades pass a staged smoke test before swapping.
+
+`syke trust` prints the exact boundary on this machine. `syke trust doctor --fix` repairs what it can.
+
+## Commands
 
 ```bash
-syke memex
-syke ask "what changed this week?"
+syke --json                                    # orientation: health, peers, pages, next actions
+syke memex                                     # read MEMEX.md (--peer <name> for a peer's notes)
+syke ask "what changed this week?"             # ask Syke (--on <peer|auto> for another machine)
+syke record "Decision: keep pages in place."   # save a note (--space <id>, --share to tell peers)
+syke page save ./report.html --title "Report"  # save a page (also list, open, remove)
+syke peers                                     # paired devices: pair, join, ping, notes
+syke share ./report.html                       # [human-gated] friend link or public snapshot
+syke trust                                     # boundary, doctor --fix, status, cost
+syke setup                                     # setup, auth, pi, spaces, relay, daemon, web
 ```
 
-## Daily Use
+For long notes or text with shell characters, pipe it in: `printf '%s\n' "$NOTE" | syke record`.
 
-```bash
-syke memex
-syke ask "what should I remember about this project?"
-syke record "Decision: keep the onboarding flow interactive and local."
-syke status
-syke doctor
-```
+## Harnesses and platforms
 
-For long notes, pasted transcripts, or shell-sensitive content, prefer stdin so
-the shell does not reinterpret or retain the content:
+Syke reads Claude Code, Claude Desktop, Codex, Pi, OpenCode, Cursor, GitHub Copilot, Google Antigravity and Hermes. Session hooks cover Claude Code, Codex and Antigravity. [PLATFORMS.md](PLATFORMS.md) lists every artifact path.
 
-```bash
-printf '%s\n' 'Decision: keep $(literal) and `quoted` chars.' | syke record
-```
+Syke is pre-1.0. macOS and Linux have full support. Windows is experimental and runs best under WSL2 with systemd. Phones, tablets and browsers join as paired clients.
 
-The important split:
+## Shipped and next
 
-- `syke memex` shows the current memory projection.
-- `syke ask` searches and reasons over the underlying timeline.
-- `syke record` admits an external record; the next synthesis decides whether it changes memory.
-- `syke web --open` shows the local visual timeline.
+Everything above ships today. Next is proactive Syke — short updates when a worker finishes, opt-in watches and digests, a native desktop shell. After that, smoother continuity across your own devices. See the [roadmap](docs/ROADMAP.md).
 
-## Local Timeline
-
-Syke serves a private local timeline. It is for visualization only. 
-
-```bash
-syke web --open
-```
-
-The timeline shows:
-
-- memory cycles
-- asks and traces
-- MEMEX content and diffs
-- linked memory cells
-- first-run/bootstrap state
-- daemon log tail
-
-## Supported Harnesses
-
-Syke reads local artifacts from agent tools you already use. This list controls
-native history ingestion, not which terminal agents can install or use Syke:
-
-- Claude Code
-- Codex
-- Pi coding agent
-- OpenCode
-- Cursor
-- GitHub Copilot
-- Google Antigravity (2.0, CLI, and IDE surfaces)
-- Hermes
-
-See [PLATFORMS.md](PLATFORMS.md) for exact artifact paths and current status.
-
-## How Agents Use Syke
-
-Once setup is done, agents should usually use three commands:
-
-```bash
-syke memex
-syke ask "what is the current context?"
-syke record "Decision: ship the onboarding fix before changing the API."
-```
-
-For automation, `syke setup --agent` returns JSON with a `status`, exact
-`next_steps`, and setup diagnostics. Its output is the setup protocol for
-installers and non-interactive agents. Humans should start with plain
-`syke setup`.
-
-More detail: [Setup Guide](docs/SETUP.md).
-
-## What Syke Stores
-
-Syke is local-machine first.
-
-- Installation root: `~/.syke/`
-- Controller-writable workspace: `~/.syke/workspace/`
-- Mutable graph: `~/.syke/workspace/syke.db`
-- Current projection: `~/.syke/workspace/MEMEX.md`
-- Installed self-model: packaged `syke/runtime/syke_self.md` (read-only)
-- Adapter guides: `~/.syke/workspace/adapters/{source}.md`
-- Durable operational runtime: `~/.syke/control/runtime/`
-- Host-managed Pi auth/provider state: `~/.syke/pi-agent/`
-- Protected native Pi sessions: `~/.syke/control/sessions/`
-- Protected final synthesis receipts: `~/.syke/control/receipts/`
-- Protected raw records: `~/.syke/control/records/`
-
-On macOS, Pi writes its native sessions as trusted runtime state. The model's
-`read`, `bash`, `edit`, and `write` tools run behind a filesystem sandbox:
-the current user's `$HOME` is readable while ordinary computer files remain
-read-only. Only the Syke workspace and durable runtime are writable. Sessions,
-receipts, records, and recovery state remain explicitly non-writable.
-`workspace/syke.db` is Syke's only active semantic/control database; native
-tools may keep their own source stores. Linux does not yet provide the same
-OS-enforced model-tool boundary. Content returned by model tools can be
-processed by the configured provider and retained in protected native sessions.
-
-## Docs
-
-- [Setup Guide](docs/SETUP.md)
-- [Providers](docs/PROVIDERS.md)
-- [Config Reference](docs/CONFIG_REFERENCE.md)
+- [Setup guide](docs/SETUP.md)
+- [Providers and runtime control](docs/PROVIDERS.md)
 - [Architecture](docs/ARCHITECTURE.md)
-- [Docs Index](docs/README.md)
+- [Wire protocol (`syke.protocol.v2`)](docs/PROTOCOL.md)
+- [Config reference](docs/CONFIG_REFERENCE.md)
+- [Self-hosting the relay](deploy/relay/README.md)
+- [Docs index](docs/README.md)
+- [License (AGPL-3.0-only)](LICENSE) · [Trademark policy](TRADEMARKS.md)

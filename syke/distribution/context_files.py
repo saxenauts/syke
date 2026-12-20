@@ -74,7 +74,7 @@ def _write_text_file(target: Path, content: str) -> bool:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(".tmp")
     tmp.write_text(content, encoding="utf-8")
-    tmp.rename(target)
+    tmp.replace(target)
     return True
 
 
@@ -91,8 +91,21 @@ def _build_cursor_command_content() -> str:
     )
 
 
+def _strip_yaml_frontmatter(text: str) -> str:
+    """Remove a leading YAML frontmatter block (`--- ... ---`) if present."""
+    if not text.startswith("---"):
+        return text
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return text
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            return "".join(lines[idx + 1 :]).lstrip("\r\n")
+    return text
+
+
 def _build_copilot_agent_content() -> str:
-    skill_body = _get_skill_content()
+    skill_body = _strip_yaml_frontmatter(_get_skill_content())
     return (
         "---\n"
         "name: Syke\n"
@@ -110,13 +123,31 @@ def _build_antigravity_workflow_content() -> str:
         "- Fast read: `syke memex`\n"
         '- Deep recall: `syke ask "..."`\n'
         '- Persist useful observations: `syke record "..."`\n'
-        "- Health/debug: `syke status`, `syke doctor`\n"
+        "- Health/debug: `syke trust status`, `syke trust doctor`\n"
     )
+
+
+def _is_duplicate_agy_legacy_skills_dir(
+    skills_dir: Path, all_dirs: list[Path] | tuple[Path, ...]
+) -> bool:
+    """Skip ~/.gemini/antigravity-cli/skills when the native AGY plugin is installed under the same .gemini root."""
+    parts = skills_dir.parts
+    if len(parts) < 3 or parts[-3:] != (".gemini", "antigravity-cli", "skills"):
+        return False
+    gemini_root = skills_dir.parent.parent
+    plugin_root = gemini_root / "config" / "plugins" / "syke"
+    if plugin_root.exists():
+        return True
+    plugin_skills = plugin_root / "skills"
+    return plugin_skills in all_dirs and (gemini_root / "config").exists()
 
 
 def _skill_target_paths() -> list[Path]:
     return [
-        skills_dir / "syke" / "SKILL.md" for skills_dir in SKILLS_DIRS if skills_dir.parent.exists()
+        skills_dir / "syke" / "SKILL.md"
+        for skills_dir in SKILLS_DIRS
+        if skills_dir.parent.exists()
+        and not _is_duplicate_agy_legacy_skills_dir(skills_dir, SKILLS_DIRS)
     ]
 
 

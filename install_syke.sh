@@ -125,14 +125,20 @@ run_setup_agent() {
 
 configure_provider_from_env() {
   [[ -n "$SYKE_PROVIDER" ]] || return 1
-  [[ -n "$SYKE_API_KEY" ]] || return 1
+  if [[ -z "$SYKE_API_KEY" && ( -z "$SYKE_BASE_URL" || -z "$SYKE_MODEL" ) ]]; then
+    return 1
+  fi
 
   local -a cmd
   cmd=("$SYKE_BIN")
   while IFS= read -r line; do
     cmd+=("$line")
   done < <(build_user_args)
-  cmd+=("auth" "set" "$SYKE_PROVIDER" "--api-key" "$SYKE_API_KEY" "--use")
+  cmd+=("setup" "auth" "set" "$SYKE_PROVIDER")
+  if [[ -n "$SYKE_API_KEY" ]]; then
+    cmd+=("--api-key" "$SYKE_API_KEY")
+  fi
+  cmd+=("--use")
   if [[ -n "$SYKE_MODEL" ]]; then
     cmd+=("--model" "$SYKE_MODEL")
   fi
@@ -165,11 +171,18 @@ main() {
   fi
 
   if [[ "$status" == "needs_provider" ]]; then
-    if [[ -n "$SYKE_PROVIDER" || -n "$SYKE_API_KEY" ]]; then
-      if [[ -z "$SYKE_PROVIDER" || -z "$SYKE_API_KEY" ]]; then
-        log "SYKE_PROVIDER and SYKE_API_KEY must both be set to configure auth non-interactively."
-        exit 3
-      fi
+    local has_any_auth_env=0
+    local has_valid_auth_env=0
+    if [[ -n "$SYKE_PROVIDER" || -n "$SYKE_API_KEY" || -n "$SYKE_BASE_URL" || -n "$SYKE_MODEL" ]]; then
+      has_any_auth_env=1
+    fi
+    if [[ -n "$SYKE_PROVIDER" ]] && { [[ -n "$SYKE_API_KEY" ]] || { [[ -n "$SYKE_BASE_URL" && -n "$SYKE_MODEL" ]]; }; }; then
+      has_valid_auth_env=1
+    fi
+
+    if [[ "$has_any_auth_env" == "1" && "$has_valid_auth_env" == "0" ]]; then
+      log "Set SYKE_PROVIDER with SYKE_API_KEY (or SYKE_BASE_URL + SYKE_MODEL for a local OpenAI-compatible endpoint) to configure auth non-interactively."
+      exit 3
     fi
 
     if configure_provider_from_env; then
@@ -177,14 +190,16 @@ main() {
       setup_exit="$(run_setup_agent "$setup_json")"
       status="$(json_get "$setup_json" "status")"
       log "setup status after auth: ${status:-unknown} (exit=${setup_exit})"
-    elif [[ -n "$SYKE_PROVIDER" && -n "$SYKE_API_KEY" ]]; then
+    elif [[ "$has_valid_auth_env" == "1" ]]; then
       log "provider configuration failed for '$SYKE_PROVIDER'. Inspect the auth error above."
       exit 3
     else
       local setup_hint="syke setup --agent"
-      log "provider is required but SYKE_PROVIDER/SYKE_API_KEY were not set."
+      log "provider is required but SYKE_PROVIDER/SYKE_API_KEY (or SYKE_BASE_URL + SYKE_MODEL) were not set."
       log "next steps:"
-      log "  syke auth set <provider> --api-key <KEY> --use"
+      log "  syke setup auth set <provider> --api-key <KEY> --use"
+      log "  # or for a local OpenAI-compatible endpoint:"
+      log "  syke setup auth set <provider> --base-url <URL> --model <MODEL> --use"
       log "  $setup_hint"
       exit 3
     fi
@@ -200,6 +215,17 @@ main() {
   log "estimated minutes: $(json_get "$setup_json" "estimated_minutes")"
   log "estimate basis files: $(json_get "$setup_json" "total_files")"
 
+  local -a harness_cmd
+  harness_cmd=("$SYKE_BIN")
+  while IFS= read -r line; do
+    harness_cmd+=("$line")
+  done < <(build_user_args)
+  harness_cmd+=("setup" "harnesses" "--fix" "--json")
+  if "${harness_cmd[@]}" >/dev/null 2>&1; then
+    log "harnesses synced (SKILL.md + SessionStart/PreToolUse hooks)"
+  fi
+
+  log "orient anytime with: syke --json"
   log "done"
 }
 

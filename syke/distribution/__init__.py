@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from syke.distribution.context_files import distribute_memex, install_skill
+from syke.distribution.context_files import _get_skill_content, distribute_memex, install_skill
+from syke.distribution.hooks import audit_skills_and_hooks, install_harness_integrations
 
 if TYPE_CHECKING:
     from syke.db import SykeDB
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 class DistributionRefreshResult:
     memex_path: Path | None = None
     skill_paths: list[Path] = field(default_factory=list)
+    hook_paths: list[Path] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -36,7 +38,17 @@ def refresh_distribution(
     except Exception as exc:
         result.warnings.append(f"skill install failed: {exc}")
 
+    try:
+        result.hook_paths = install_harness_integrations(_get_skill_content())
+    except Exception as exc:
+        result.warnings.append(f"harness hook install failed: {exc}")
+
     return result
 
 
-__all__ = ["DistributionRefreshResult", "refresh_distribution"]
+__all__ = [
+    "DistributionRefreshResult",
+    "audit_skills_and_hooks",
+    "install_harness_integrations",
+    "refresh_distribution",
+]

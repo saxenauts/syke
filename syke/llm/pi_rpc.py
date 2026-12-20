@@ -11,6 +11,9 @@ from typing import Any, TypedDict
 
 logger = logging.getLogger("syke.llm.pi_client")
 
+DEFAULT_IDLE_STREAM_TIMEOUT_S = 180.0
+_UNSET = object()
+
 
 class PiUsage(TypedDict):
     input_tokens: int | None
@@ -112,17 +115,39 @@ def _dedupe_tool_invocations(invocations: list[dict[str, Any]]) -> list[dict[str
 
 
 class RpcEventStream:
-    """Threaded reader for Pi's JSONL RPC stream."""
+    """Threaded LF-only JSONL reader for Pi's RPC stream.
 
-    def __init__(self, stdout):
+    Resolves ID-keyed RPC responses immediately via per-request Events (zero
+    polling sleep) while preserving wall-clock sliced timeouts (L74 sleep safety).
+    """
+
+    def __init__(
+        self,
+        stdout,
+        *,
+        on_ui_request: Callable[[dict[str, Any]], None] | None = None,
+        idle_timeout_s: float | None = DEFAULT_IDLE_STREAM_TIMEOUT_S,
+    ):
         self._stdout = stdout
         self._events: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._done = threading.Event()
+        self._settled = False
+        self._closed = False
+        self._aborted = False
+        self._sleep_interrupted = False
+        self._stalled = False
+        self._stall_error: str | None = None
+        self._idle_timeout_s: float | None = idle_timeout_s
+        self._active_tool_ids: set[str] = set()
+        self._active_tool_anon = 0
+        self._last_event_wall = time.time()
+        self._last_event_mono = time.monotonic()
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._error: str | None = None
-        self._last_reset_at = time.monotonic()
         self._callback: Callable[[dict[str, Any]], None] | None = None
+        self._on_ui_request = on_ui_request
+        self._pending_requests: dict[str, tuple[threading.Event, list[dict[str, Any]]]] = {}
 
     def start(self) -> None:
         self._thread.start()
@@ -131,11 +156,60 @@ class RpcEventStream:
         with self._lock:
             self._callback = callback
 
+    def register_request(self, request_id: str) -> threading.Event:
+        ev = threading.Event()
+        with self._lock:
+            # Check if response already arrived before register (defensive).
+            for event in self._events:
+                if event.get("type") == "response" and event.get("id") == request_id:
+                    holder = [event]
+                    ev.set()
+                    self._pending_requests[request_id] = (ev, holder)
+                    return ev
+            self._pending_requests[request_id] = (ev, [])
+            if self._closed:
+                ev.set()
+        return ev
+
+    def wait_request(
+        self,
+        request_id: str,
+        *,
+        timeout: float = 30.0,
+        is_alive_fn: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        """Wait for a response matching ``request_id`` using sleep-aware wall-clock slicing."""
+        with self._lock:
+            entry = self._pending_requests.get(request_id)
+        if entry is None:
+            return None
+        ev, holder = entry
+        deadline = time.time() + max(timeout, 0.1)
+        try:
+            while True:
+                remaining = deadline - time.time()
+                signaled = ev.wait(timeout=min(max(remaining, 0.0), 5.0))
+                with self._lock:
+                    if holder:
+                        return holder[0]
+                    closed = self._closed
+                if closed or (is_alive_fn is not None and not is_alive_fn()):
+                    return None
+                if signaled and not holder:
+                    return None
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for Pi RPC response {request_id}")
+        finally:
+            with self._lock:
+                self._pending_requests.pop(request_id, None)
+
     def _read_loop(self) -> None:
         try:
-            for line in self._stdout:
-                received_at = time.monotonic()
-                line = line.strip()
+            for raw_line in self._stdout:
+                if isinstance(raw_line, (bytes, bytearray)):
+                    line = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace").strip()
+                else:
+                    line = raw_line.strip()
                 if not line:
                     continue
                 try:
@@ -145,19 +219,51 @@ class RpcEventStream:
                     continue
 
                 callback: Callable[[dict[str, Any]], None] | None = None
+                ui_handler: Callable[[dict[str, Any]], None] | None = None
                 with self._lock:
-                    if received_at < self._last_reset_at:
-                        continue
                     self._events.append(event)
+                    self._last_event_wall = time.time()
+                    self._last_event_mono = time.monotonic()
                     callback = self._callback
 
                     event_type = event.get("type", "")
-                    if event_type == "agent_settled":
+                    if event_type == "tool_execution_start":
+                        tool_call_id = event.get("toolCallId")
+                        if isinstance(tool_call_id, str) and tool_call_id:
+                            self._active_tool_ids.add(tool_call_id)
+                        else:
+                            self._active_tool_anon += 1
+                    elif event_type == "tool_execution_end":
+                        tool_call_id = event.get("toolCallId")
+                        if isinstance(tool_call_id, str) and tool_call_id in self._active_tool_ids:
+                            self._active_tool_ids.discard(tool_call_id)
+                        elif self._active_tool_anon > 0:
+                            self._active_tool_anon -= 1
+                        elif self._active_tool_ids:
+                            self._active_tool_ids.pop()
+                    elif event_type == "response":
+                        req_id = event.get("id")
+                        if isinstance(req_id, str) and req_id in self._pending_requests:
+                            ev, holder = self._pending_requests[req_id]
+                            holder.append(event)
+                            ev.set()
+                        elif event.get("success") is False:
+                            self._error = event.get("error", "Pi command failed")
+                    elif event_type == "agent_settled":
+                        self._active_tool_ids.clear()
+                        self._active_tool_anon = 0
+                        self._settled = True
                         self._done.set()
                     elif event_type == "error":
                         self._error = event.get("message", "Unknown Pi error")
-                    elif event_type == "response" and event.get("success") is False:
-                        self._error = event.get("error", "Pi command failed")
+                    elif event_type == "extension_ui_request":
+                        ui_handler = self._on_ui_request
+
+                if ui_handler is not None:
+                    try:
+                        ui_handler(event)
+                    except Exception:
+                        logger.debug("Pi UI request handler failed", exc_info=True)
 
                 if callback is not None:
                     try:
@@ -168,36 +274,191 @@ class RpcEventStream:
                             if self._callback is callback:
                                 self._callback = None
         except Exception as exc:
-            self._error = str(exc)
+            with self._lock:
+                self._error = str(exc)
+        finally:
+            with self._lock:
+                self._closed = True
+                if not self._settled and not self._error and not self._aborted:
+                    self._error = "Pi RPC stream closed before agent settled"
+                for ev, _holder in self._pending_requests.values():
+                    ev.set()
+                self._done.set()
+
+    def signal_abort(self) -> None:
+        """Immediately wake any waiter when the prompt is aborted/canceled."""
+        with self._lock:
+            self._aborted = True
+            if not self._error:
+                self._error = "canceled"
             self._done.set()
 
-    def wait(self, timeout: float | None = None) -> bool:
-        if timeout is None:
-            return self._done.wait(timeout=None)
-        # Wall-clock bounded wait. threading.Event.wait runs on the
-        # monotonic clock, which freezes during system sleep — a 10-minute
-        # timeout would silently span hours. Slice the wait so expiry is
-        # re-checked against wall time as it elapses.
-        deadline = time.time() + timeout
+    def wait(
+        self,
+        timeout: float | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
+        idle_timeout_s: float | None | object = _UNSET,
+    ) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        raw_idle = self._idle_timeout_s if idle_timeout_s is _UNSET else idle_timeout_s
+        effective_idle_timeout: float | None = (
+            float(raw_idle) if isinstance(raw_idle, (int, float)) and float(raw_idle) > 0 else None
+        )
+        if timeout is None and effective_idle_timeout is None:
+            if cancel_event is None:
+                self._done.wait(timeout=None)
+                with self._lock:
+                    return self._settled
+            while True:
+                if self._done.wait(timeout=0.05):
+                    with self._lock:
+                        return self._settled
+                if cancel_event.is_set():
+                    return False
+
+        # Wall-clock bounded wait with idle-stream stall watchdog.
+        # threading.Event.wait runs on the monotonic clock, which freezes during
+        # system sleep — a 10-minute timeout would silently span hours (L74).
+        # Slice the wait so expiry, system sleep, and silent upstream stalls are
+        # re-checked promptly while active tool executions remain exempt.
+        wall_start = time.time()
+        mono_start = time.monotonic()
+        deadline = None if timeout is None else (wall_start + timeout)
+        base_slice_cap = 0.05 if cancel_event is not None else 5.0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if self._done.is_set():
+                with self._lock:
+                    return self._settled
+
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            remaining = None if deadline is None else (deadline - now_wall)
+
+            if remaining is not None and remaining <= 0:
+                wall_elapsed = now_wall - wall_start
+                mono_elapsed = now_mono - mono_start
+                if (wall_elapsed - mono_elapsed) > 30.0:
+                    with self._lock:
+                        self._sleep_interrupted = True
+                return False
+
+            with self._lock:
+                has_active_tools = bool(self._active_tool_ids) or self._active_tool_anon > 0
+                last_mono = max(self._last_event_mono, mono_start)
+                last_wall = max(self._last_event_wall, wall_start)
+
+            idle_remaining: float | None = None
+            if effective_idle_timeout is not None and not has_active_tools:
+                idle_mono = now_mono - last_mono
+                idle_wall = now_wall - last_wall
+                if (idle_wall - idle_mono) > 30.0 and idle_wall >= effective_idle_timeout:
+                    with self._lock:
+                        self._sleep_interrupted = True
+                    return False
+                if idle_mono >= effective_idle_timeout:
+                    if self._done.is_set():
+                        with self._lock:
+                            return self._settled
+                    msg = (
+                        f"Pi upstream stream stalled with no events for "
+                        f"{idle_mono:.1f}s (idle_timeout_s={effective_idle_timeout:.1f}s)"
+                    )
+                    with self._lock:
+                        self._stalled = True
+                        self._stall_error = msg
+                        if not self._error:
+                            self._error = msg
+                    raise TimeoutError(msg)
+                idle_remaining = max(0.0, effective_idle_timeout - idle_mono)
+
+            wait_slice = base_slice_cap
+            if remaining is not None:
+                wait_slice = min(wait_slice, max(remaining, 0.0))
+            if idle_remaining is not None:
+                wait_slice = min(wait_slice, max(idle_remaining, 0.005))
+            if effective_idle_timeout is not None and has_active_tools:
+                wait_slice = min(wait_slice, max(min(effective_idle_timeout / 4.0, 1.0), 0.01))
+
+            if self._done.wait(timeout=wait_slice):
+                with self._lock:
+                    return self._settled
+
+    def wait_settled_after_abort(self, timeout: float = 2.0) -> bool:
+        """Wait briefly for Pi to emit ``agent_settled`` after ``clear_queue`` + ``abort``."""
+        with self._lock:
+            if self._settled:
+                return True
+            if self._closed:
+                return False
+            self._done.clear()
+        deadline = time.time() + max(timeout, 0.05)
         while True:
             remaining = deadline - time.time()
-            if self._done.wait(timeout=min(max(remaining, 0.0), 5.0)):
-                return True
+            if self._done.wait(timeout=min(max(remaining, 0.0), 0.25)):
+                with self._lock:
+                    return self._settled and not self._closed
             if remaining <= 0:
                 return False
 
     def rearm(self) -> None:
         """Wait for the next settle while keeping this prompt's events."""
         with self._lock:
-            self._done.clear()
+            self._settled = False
+            self._stalled = False
+            self._stall_error = None
+            self._active_tool_ids.clear()
+            self._active_tool_anon = 0
+            self._last_event_wall = time.time()
+            self._last_event_mono = time.monotonic()
+            if not self._closed and not self._aborted:
+                self._done.clear()
 
-    def reset(self) -> None:
-        time.sleep(0.1)
+    def begin_turn(self) -> None:
+        """Prepare stream for a new prompt/command with zero sleep overhead."""
         with self._lock:
             self._events.clear()
-            self._done.clear()
+            self._settled = False
+            self._aborted = False
+            self._sleep_interrupted = False
+            self._stalled = False
+            self._stall_error = None
+            self._active_tool_ids.clear()
+            self._active_tool_anon = 0
+            self._last_event_wall = time.time()
+            self._last_event_mono = time.monotonic()
             self._error = None
-            self._last_reset_at = time.monotonic()
+            if self._closed:
+                self._error = "Pi RPC stream closed"
+                self._done.set()
+            else:
+                self._done.clear()
+
+    def reset(self) -> None:
+        self.begin_turn()
+
+    @property
+    def sleep_interrupted(self) -> bool:
+        with self._lock:
+            return self._sleep_interrupted
+
+    @property
+    def stalled(self) -> bool:
+        with self._lock:
+            return self._stalled
+
+    @property
+    def stall_error(self) -> str | None:
+        with self._lock:
+            return self._stall_error
+
+    @property
+    def active_tool_count(self) -> int:
+        with self._lock:
+            return len(self._active_tool_ids) + self._active_tool_anon
 
     @property
     def events(self) -> list[dict[str, Any]]:
@@ -206,7 +467,18 @@ class RpcEventStream:
 
     @property
     def error(self) -> str | None:
-        return self._error
+        with self._lock:
+            return self._error
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    @property
+    def aborted(self) -> bool:
+        with self._lock:
+            return self._aborted
 
     def get_output(self) -> str:
         text_deltas: list[str] = []
@@ -350,8 +622,11 @@ class _StderrDrain:
 
     def _read_loop(self) -> None:
         try:
-            for line in self._stderr:
-                line = line.rstrip()
+            for raw_line in self._stderr:
+                if isinstance(raw_line, (bytes, bytearray)):
+                    line = raw_line.decode("utf-8", errors="replace").rstrip()
+                else:
+                    line = raw_line.rstrip()
                 if not line:
                     continue
                 with self._lock:

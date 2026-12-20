@@ -29,16 +29,20 @@ def run_ask(
 
     db_path = getattr(db, "db_path", None)
     if isinstance(db_path, str) and db_path and db_path != ":memory:":
-        from syke.daemon.ipc import ask_via_daemon
+        from syke.daemon import ipc as daemon_ipc
 
-        # The daemon owns ask runtime policy. Caller-local timeout knobs must
-        # not shorten shared Syke answers or force a direct Pi fallback.
-        return ask_via_daemon(
-            user_id=user_id,
-            syke_db_path=db_path,
-            question=question,
-            on_event=kwargs.get("on_event"),
-        )
+        if daemon_ipc.unix_ipc_supported():
+            # The daemon owns ask runtime policy. Caller-local timeout knobs must
+            # not shorten shared Syke answers or force a direct Pi fallback.
+            ipc_kwargs: dict[str, Any] = {
+                "user_id": user_id,
+                "syke_db_path": db_path,
+                "question": question,
+                "on_event": kwargs.get("on_event"),
+            }
+            if kwargs.get("thinking_level"):
+                ipc_kwargs["thinking_level"] = kwargs["thinking_level"]
+            return daemon_ipc.ask_via_daemon(**ipc_kwargs)
 
     timeout = _resolve_ask_timeout(kwargs.get("timeout"))
     if timeout is not None:

@@ -85,8 +85,9 @@ def test_fresh_operations_show_the_operating_notes_file(
         assert prompt.count("# Operating notes") == 1
         assert "Reuse workspace/update_memex.py for MEMEX edits." in prompt
         assert str(notes.resolve()) in prompt
-        assert prompt.index("# MEMEX") < prompt.index("# Operating notes")
         assert prompt.index("# Operating notes") < prompt.index("# This run")
+    assert ask.index("# MEMEX") < ask.index("# Operating notes")
+    assert synthesis.index("# Operating notes") < synthesis.index("# MEMEX")
 
     notes.write_text("Preserve useful evidence routes.\n", encoding="utf-8")
     next_ask = build_prompt(tmp_path, db=db, user_id=user_id, now=NOW, context="ask")

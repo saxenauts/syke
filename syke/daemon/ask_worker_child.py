@@ -34,18 +34,25 @@ def run_child(request: dict[str, Any]) -> int:
     details = dict(request["transport_details"])
     details["worker_pid"] = os.getpid()
 
+    if isinstance(user_id, str) and user_id.strip():
+        os.environ.setdefault("SYKE_USER", user_id.strip())
+
     from syke.cli_support.context import get_db
     from syke.llm.backends.pi_ask import pi_ask
+    from syke.runtime import stop_pi_runtime
 
-    with get_db(user_id) as db:
-        answer, metadata = pi_ask(
-            db,
-            user_id,
-            question,
-            on_event=lambda event: _emit(_event_to_payload(event)),
-            transport="daemon_worker",
-            transport_details=details,
-        )
+    try:
+        with get_db(user_id) as db:
+            answer, metadata = pi_ask(
+                db,
+                user_id,
+                question,
+                on_event=lambda event: _emit(_event_to_payload(event)),
+                transport="daemon_worker",
+                transport_details=details,
+            )
+    finally:
+        stop_pi_runtime()
 
     _emit({"type": "result", "answer": answer, "metadata": metadata})
     return 0

@@ -64,7 +64,7 @@ def auth(ctx: click.Context) -> None:
                 "Loading provider summary...",
                 lambda: provider_payload(ctx.obj.get("provider")),
             )
-            console.print(f"\n[bold]syke auth[/bold]  [dim]{ctx.obj['user']}[/dim]")
+            console.print(f"\n[bold]syke setup auth[/bold]  [dim]{ctx.obj['user']}[/dim]")
             render_provider_summary(provider, indent="  ")
             return
         ctx.invoke(auth_status)
@@ -118,7 +118,7 @@ def auth_status(ctx: click.Context, use_json: bool) -> None:
         )
         return
 
-    console.print(f"\n[bold]syke auth[/bold]  [dim]{ctx.obj['user']}[/dim]")
+    console.print(f"\n[bold]syke setup auth[/bold]  [dim]{ctx.obj['user']}[/dim]")
     if active:
         render_setup_line("active provider", active, detail="Pi settings")
     else:
@@ -268,7 +268,8 @@ def auth_login(
         raise click.UsageError(f"Unknown provider '{provider}'. Valid: {valid}")
     if not entry.oauth:
         raise click.UsageError(
-            f"{provider} does not advertise Pi-native OAuth login. Use `syke auth set ...` instead."
+            f"{provider} does not advertise Pi-native OAuth login. "
+            "Use `syke setup auth set ...` instead."
         )
 
     _ensure_auth_runtime()

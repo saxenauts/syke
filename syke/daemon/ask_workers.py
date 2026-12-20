@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import os
-import selectors
+import queue
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TextIO, cast
+from typing import TextIO
 
 from syke.config import ASK_MAX_PARALLEL, ASK_TIMEOUT
 from syke.llm.backends import AskEvent
@@ -52,6 +52,7 @@ class DaemonAskWorkerSupervisor:
         question: str,
         on_event: Callable[[AskEvent], None] | None,
         transport_details: dict[str, object],
+        extra_env: Mapping[str, str] | None = None,
     ) -> tuple[str, dict[str, object]]:
         wait_started = time.monotonic()
         if not self._acquire_capacity():
@@ -72,6 +73,7 @@ class DaemonAskWorkerSupervisor:
                     },
                 },
                 on_event=on_event,
+                extra_env=extra_env,
             )
             enriched = {**transport_details, **metadata}
             enriched.setdefault("transport", "daemon_worker")
@@ -111,14 +113,23 @@ class DaemonAskWorkerSupervisor:
             return list(self.command)
         return [sys.executable, "-m", "syke.daemon.ask_worker_child"]
 
-    def _worker_env(self) -> dict[str, str]:
+    def _worker_env(self, *, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
         from syke.pi_state import build_pi_agent_env, get_default_provider
         from syke.runtime.child_env import build_child_process_env
 
         provider = os.getenv("SYKE_PROVIDER") or get_default_provider()
-        return build_child_process_env(build_pi_agent_env(), provider=provider)
+        runtime_env = dict(build_pi_agent_env())
+        for key in ("SYKE_DAEMON_RO_SOCKET", "SYKE_IPC_TOKEN", "SYKE_USER"):
+            val = (extra_env or {}).get(key) or os.getenv(key)
+            if val:
+                runtime_env[key] = str(val)
+        return build_child_process_env(runtime_env, provider=provider)
 
-    def _start_child(self) -> subprocess.Popen[str]:
+    def _start_child(
+        self,
+        *,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> subprocess.Popen[str]:
         child = subprocess.Popen(
             self._worker_command(),
             stdin=subprocess.PIPE,
@@ -126,7 +137,7 @@ class DaemonAskWorkerSupervisor:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
-            env=self._worker_env(),
+            env=self._worker_env(extra_env=extra_env),
         )
         with self._lock:
             self._children.add(child)
@@ -137,8 +148,9 @@ class DaemonAskWorkerSupervisor:
         request: dict[str, object],
         *,
         on_event: Callable[[AskEvent], None] | None,
+        extra_env: Mapping[str, str] | None = None,
     ) -> tuple[str, dict[str, object]]:
-        child = self._start_child()
+        child = self._start_child(extra_env=extra_env) if extra_env else self._start_child()
         stderr_lines: list[str] = []
         try:
             assert child.stdin is not None
@@ -151,35 +163,41 @@ class DaemonAskWorkerSupervisor:
             # Wall-clock liveness deadline: monotonic clocks freeze during
             # system sleep, stretching this timeout by the sleep duration.
             deadline = time.time() + float(ASK_TIMEOUT) + 5.0
-            selector = selectors.DefaultSelector()
-            selector.register(child.stdout, selectors.EVENT_READ, "stdout")
-            selector.register(child.stderr, selectors.EVENT_READ, "stderr")
+            lines_q: queue.Queue[tuple[str, str | None]] = queue.Queue()
 
-            try:
-                while selector.get_map():
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        raise TimeoutError("ask worker timed out")
-                    events = selector.select(timeout=min(remaining, 0.25))
-                    if not events:
-                        if child.poll() is not None:
-                            self._drain_closed_pipes(selector)
-                        continue
-                    for key, _mask in events:
-                        stream = cast(TextIO, key.fileobj)
-                        line = stream.readline()
-                        if not line:
-                            selector.unregister(stream)
-                            continue
-                        if key.data == "stderr":
-                            stderr_lines.append(line.rstrip())
-                            continue
-                        result = self._handle_stdout_line(line, on_event=on_event)
-                        if result is not None:
-                            self._wait_after_result(child)
-                            return result
-            finally:
-                selector.close()
+            def _pump(stream: TextIO, name: str) -> None:
+                try:
+                    for raw_line in stream:
+                        lines_q.put((name, raw_line))
+                except OSError:
+                    pass
+                finally:
+                    lines_q.put((name, None))
+
+            t_out = threading.Thread(target=_pump, args=(child.stdout, "stdout"), daemon=True)
+            t_err = threading.Thread(target=_pump, args=(child.stderr, "stderr"), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            open_streams = {"stdout", "stderr"}
+            while open_streams:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError("ask worker timed out")
+                try:
+                    stream_name, line = lines_q.get(timeout=min(remaining, 0.25))
+                except queue.Empty:
+                    continue
+                if line is None:
+                    open_streams.discard(stream_name)
+                    continue
+                if stream_name == "stderr":
+                    stderr_lines.append(line.rstrip())
+                    continue
+                result = self._handle_stdout_line(line, on_event=on_event)
+                if result is not None:
+                    self._wait_after_result(child)
+                    return result
 
             returncode = child.wait(timeout=2)
             stderr = "\n".join(stderr_lines[-20:])
@@ -198,13 +216,6 @@ class DaemonAskWorkerSupervisor:
         finally:
             with self._lock:
                 self._children.discard(child)
-
-    def _drain_closed_pipes(self, selector: selectors.BaseSelector) -> None:
-        for key in list(selector.get_map().values()):
-            stream = cast(TextIO, key.fileobj)
-            line = stream.readline()
-            if not line:
-                selector.unregister(stream)
 
     def _handle_stdout_line(
         self,

@@ -280,9 +280,9 @@ def test_query_health_updates_provider_blocker_without_model_resolution(tmp_path
     assert h["last_cycle"] is None
     assert h["setup_blocker"]["kind"] == "provider"
     assert "No provider configured" in h["setup_blocker"]["reason"]
-    assert "syke auth status" in h["setup_blocker"]["next_steps"]
+    assert "syke setup auth status" in h["setup_blocker"]["next_steps"]
     assert (
-        "syke auth set <provider> --api-key <KEY> --model <model> --use"
+        "syke setup auth set <provider> --api-key <KEY> --model <model> --use"
         in h["setup_blocker"]["next_steps"]
     )
     assert "syke setup --agent" in h["setup_blocker"]["next_steps"]

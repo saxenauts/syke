@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import os
+import tomllib
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from syke.config_file import THINKING_LEVELS, SykeConfig, expand_path, load_config
+from syke.config_file import (
+    DEFAULT_SKILLS_DIRS,
+    THINKING_LEVELS,
+    SykeConfig,
+    expand_path,
+    load_config,
+)
 
 # Syke home directory (persisted config, credentials)
 SYKE_HOME = Path.home() / ".syke"
@@ -33,8 +40,18 @@ def _is_source_install() -> bool:
 # ── Paths (config.toml → env var override) ──────────────────────────────────
 
 
-# Capability installation paths
-SKILLS_DIRS = [expand_path(p) for p in CFG.paths.distribution.skills_dirs]
+# Capability installation paths (always merge built-in defaults so older config.toml
+# files never silently drop newly supported harness paths such as ~/.gemini/config/).
+SKILLS_DIRS = list(
+    dict.fromkeys(
+        expand_path(p)
+        for p in (
+            *DEFAULT_SKILLS_DIRS,
+            *CFG.paths.distribution.skills_dirs,
+            *CFG.paths.distribution.extra_skills_dirs,
+        )
+    )
+)
 
 
 # ── Helper: env var or config value ─────────────────────────────────────────
@@ -56,11 +73,34 @@ def _env_int(var: str, cfg_val: int) -> int:
 
 # ── Agent settings ─────────────────────────────────────────────────────────
 
+
+def _read_ask_thinking_level(config_path: Path | None = None) -> str:
+    """Resolve [ask] thinking_level (env override > config.toml > 'high')."""
+    cfg_val: str | None = None
+    if config_path is None:
+        cfg_val = CFG.ask.thinking_level
+    elif config_path.is_file():
+        try:
+            with open(config_path, "rb") as handle:
+                raw = tomllib.load(handle)
+            ask_section = raw.get("ask")
+            if isinstance(ask_section, dict):
+                val = ask_section.get("thinking_level")
+                if isinstance(val, str) and val:
+                    cfg_val = val
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    resolved = _env_str("SYKE_ASK_THINKING_LEVEL", cfg_val) or "high"
+    return resolved if resolved in THINKING_LEVELS else "high"
+
+
 # Ask agent
 # The ask timeout is durable config, not caller-local environment. Agents often
 # launch Syke from transient shells; they must not be able to shorten daemon asks.
 ASK_TIMEOUT: int = CFG.ask.timeout
+INTERACTIVE_ASK_TIMEOUT: int = CFG.ask.interactive_timeout
 ASK_MAX_PARALLEL: int = _env_int("SYKE_MAX_PARALLEL_ASKS", CFG.ask.max_parallel)
+ASK_THINKING_LEVEL: str = _read_ask_thinking_level()
 
 # Synthesis agent
 SYNC_TIMEOUT: int = _env_int("SYKE_SYNC_TIMEOUT", CFG.synthesis.timeout)

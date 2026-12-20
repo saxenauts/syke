@@ -1,0 +1,87 @@
+name: Deploy Open-Source Syke Viewer (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "viewer/**"
+      - ".github/workflows/deploy-viewer.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-viewer
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax-check viewer JavaScript
+        run: |
+          node --check viewer/app.js
+          node --check viewer/peer_client.js
+      - name: Configure custom domain (CNAME)
+        env:
+          REPO_FULL_NAME: ${{ github.repository }}
+          CUSTOM_CNAME: ${{ vars.VIEWER_CNAME }}
+        run: |
+          if [ -n "${CUSTOM_CNAME}" ]; then
+            printf '%s\n' "${CUSTOM_CNAME}" > viewer/CNAME
+          elif [ "${REPO_FULL_NAME}" != "saxenauts/syke" ]; then
+            rm -f viewer/CNAME
+          fi
+      - name: Stamp verifiable commit provenance & cache-busting asset URLs
+        env:
+          BUILD_SHA: ${{ github.sha }}
+          BUILD_REF: ${{ github.ref_name }}
+        run: |
+          SHORT_SHA="${BUILD_SHA:0:8}"
+          printf '{"sha":"%s","ref":"%s","built_at":"%s"}\n' \
+            "${BUILD_SHA}" "${BUILD_REF}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            > viewer/version.json
+          python3 - "${BUILD_SHA}" "${SHORT_SHA}" <<'PY'
+          import pathlib
+          import sys
+
+          full_sha, short_sha = sys.argv[1], sys.argv[2]
+
+          idx_path = pathlib.Path("viewer/index.html")
+          idx = idx_path.read_text(encoding="utf-8")
+          meta_tag = f'<meta name="syke-build" content="{full_sha}" />'
+          script_src = '<script type="module" src="./app.js"></script>'
+          assert "</head>" in idx, "Missing </head> in viewer/index.html"
+          assert script_src in idx, "Missing ./app.js script tag in viewer/index.html"
+          idx = idx.replace("</head>", f"{meta_tag}\n</head>", 1)
+          idx = idx.replace(
+              script_src,
+              f'<script type="module" src="./app.js?v={short_sha}"></script>',
+              1,
+          )
+          idx_path.write_text(idx, encoding="utf-8")
+
+          app_path = pathlib.Path("viewer/app.js")
+          app = app_path.read_text(encoding="utf-8")
+          peer_import = 'from "./peer_client.js";'
+          assert peer_import in app, "Missing ./peer_client.js import in viewer/app.js"
+          app = app.replace(
+              peer_import,
+              f'from "./peer_client.js?v={short_sha}";',
+              1,
+          )
+          app_path.write_text(app, encoding="utf-8")
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: viewer
+      - id: deployment
+        uses: actions/deploy-pages@v4

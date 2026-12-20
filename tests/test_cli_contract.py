@@ -176,7 +176,7 @@ def test_setup_agent_rechecks_provider_after_installing_pi_runtime(cli_runner) -
         "daemon": "started",
         "onboarding_mode": "daemon",
     }
-    assert parsed["next_steps"][-1] == "syke status --json"
+    assert parsed["next_steps"][-1] == "syke trust status --json"
     assert inspect_payload.call_count == 2
     launch_onboarding.assert_called_once_with(user_id="test", selected_sources=[])
     onboarding = read_onboarding_state("test")
@@ -285,9 +285,9 @@ def test_setup_agent_returns_secret_safe_auth_and_exact_retry(cli_runner) -> Non
         }
     ]
     assert parsed["auth_options"] == {
-        "oauth": "syke auth login <provider> --use",
-        "api_key": "syke auth set <provider> --api-key <KEY> --use",
-        "inspect": "syke auth status --json",
+        "oauth": "syke setup auth login <provider> --use",
+        "api_key": "syke setup auth set <provider> --api-key <KEY> --use",
+        "inspect": "syke setup auth status --json",
     }
     assert parsed["next_steps"][-1] == "syke setup --agent --source codex"
 

@@ -34,6 +34,53 @@ _CATALOG: tuple[SourceSpec, ...] = (
         ),
     ),
     SourceSpec(
+        source="claude-desktop",
+        format_cluster="mixed",
+        discover=DiscoverConfig(
+            roots=[
+                DiscoverRoot(
+                    path="~/Library/Application Support/Claude/local-agent-mode-sessions",
+                    include=["**/*.jsonl", "**/*.json"],
+                ),
+                DiscoverRoot(
+                    path="~/Library/Application Support/Claude/claude-code-sessions",
+                    include=["**/*.json", "**/*.jsonl"],
+                ),
+                DiscoverRoot(
+                    path=(
+                        "~/Library/Application Support/Claude"
+                        "/IndexedDB/https_claude.ai_0.indexeddb.leveldb"
+                    ),
+                    include=["*.ldb", "*.log"],
+                ),
+                DiscoverRoot(
+                    path="~/.config/Claude/local-agent-mode-sessions",
+                    include=["**/*.jsonl", "**/*.json"],
+                ),
+                DiscoverRoot(
+                    path="~/.config/Claude/claude-code-sessions",
+                    include=["**/*.json", "**/*.jsonl"],
+                ),
+                DiscoverRoot(
+                    path="~/.config/Claude/IndexedDB/https_claude.ai_0.indexeddb.leveldb",
+                    include=["*.ldb", "*.log"],
+                ),
+                DiscoverRoot(
+                    path="~/AppData/Roaming/Claude/local-agent-mode-sessions",
+                    include=["**/*.jsonl", "**/*.json"],
+                ),
+                DiscoverRoot(
+                    path="~/AppData/Roaming/Claude/claude-code-sessions",
+                    include=["**/*.json", "**/*.jsonl"],
+                ),
+                DiscoverRoot(
+                    path="~/AppData/Roaming/Claude/IndexedDB/https_claude.ai_0.indexeddb.leveldb",
+                    include=["*.ldb", "*.log"],
+                ),
+            ]
+        ),
+    ),
+    SourceSpec(
         source="codex",
         format_cluster="mixed",
         discover=DiscoverConfig(

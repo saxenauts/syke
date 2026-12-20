@@ -351,7 +351,7 @@ def test_auth_use_rejected_key_returns_auth_exit_and_replace_command(
     result = cli_runner.invoke(cli, ["auth", "use", "opencode-go"])
 
     assert result.exit_code == 3
-    assert "syke auth set opencode-go --api-key" in result.output
+    assert "syke setup auth set opencode-go --api-key" in result.output
 
 
 def test_auth_set_missing_runtime_returns_runtime_exit(
@@ -495,7 +495,11 @@ def test_sync_source_flag_persists_and_forwards_selection(cli_runner) -> None:
     assert parsed["session_id"] == "session-1"
     assert parsed["session_file"] == "/protected/session-1.jsonl"
     assert "tool_calls" not in parsed
-    assert parsed["next_steps"] == ["syke memex", "syke status --json", "syke web --open"]
+    assert parsed["next_steps"] == [
+        "syke memex",
+        "syke trust status --json",
+        "syke setup web --open",
+    ]
     onboarding = read_onboarding_state("test")
     assert onboarding is not None
     assert onboarding["status"] == "first_synthesis_completed"

@@ -17,7 +17,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - uses: actions/setup-node@v4
-        if: runner.os == 'macOS'
         with:
           node-version: 22.23.2
       - uses: astral-sh/setup-uv@v8.1.0
