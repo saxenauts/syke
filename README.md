@@ -13,7 +13,7 @@
 
 **AI memory should be an agent.** Syke is an ambient, always-on harness that learns its own job.
 
-One continuous agent runs on each of your computers. It reads what your coding agents do, keeps a current map of your work and answers when you or any agent asks. What it rewrites about itself is plain text — `OPERATING.md` and `skills/`, never model weights. Runtime changes wait for your 1-tap approval.
+One continuous agent runs on each of your computers. It reads what your coding agents do, learns its own memory structure based on your work and answers when you or any agent asks. What it rewrites about itself is plain text — `OPERATING.md` and `skills/`. Runtime changes wait for your 1-tap approval.
 
 Yes, it gives your agents memory across harnesses. Work started in Claude Code continues in Codex without you explaining it again. It now does much more. Threads stream live and take steering mid-turn. Long investigations go to parallel background workers. Syke writes its own `skills/`, switches models, clusters and Pi versions from chat with one tap, keeps local encrypted pages and reaches your other machines and your phone through an own-device encrypted mesh.
 

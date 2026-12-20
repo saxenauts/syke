@@ -1850,7 +1850,7 @@ def test_runtime_lifecycle_web_pair_token_and_ask_config_thinking_level(
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    web_srv = SykeWebServer("tester", port, real_html_path)
+    web_srv = SykeWebServer("tester", port, real_html_path, pair_requires_session=False)
     assert web_srv.start() is True
     try:
         base = f"http://127.0.0.1:{port}"

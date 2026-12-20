@@ -1804,7 +1804,11 @@ def test_web_pairing_concurrent_with_live_net_runtime_zero_loop_collision(
 
     rt: SykeNetRuntime | None = None
     try:
-        with _start_web(tmp_path, monkeypatch) as (srv, base, home_host):
+        with _start_web(tmp_path, monkeypatch, pair_requires_session=False) as (
+            srv,
+            base,
+            home_host,
+        ):
             # Initialize host with one already-paired peer so SykeNetRuntime goes ACTIVE & CONNECTED
             ensure_owner_host_initialized(home=home_host)
             owner = load_or_create_owner_identity(home=home_host)
