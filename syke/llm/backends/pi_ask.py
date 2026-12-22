@@ -323,6 +323,26 @@ def pi_ask(
     if cancel_event is not None and cancel_event.is_set():
         return _canceled_return()
 
+    from syke import config as syke_config
+
+    if float(getattr(syke_config, "MONTHLY_BUDGET_USD", 0.0) or 0.0) > 0.0:
+        from syke.runtime.budget import budget_exceeded_message, monthly_spend_status
+
+        budget_status = monthly_spend_status(session_dir=session_dir)
+        if budget_status.get("exceeded") and budget_status.get("enforced"):
+            error_text = budget_exceeded_message(budget_status)
+            return error_text, _enrich_ask_metadata(
+                _canonical_ask_metadata(
+                    backend="pi",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    tool_calls=0,
+                    num_turns=0,
+                    error=error_text,
+                ),
+                transport=transport,
+                transport_details=transport_details,
+            )
+
     if not workspace_root.is_dir():
         error_text = "Workspace not initialized. Run `syke setup`."
         return error_text, _enrich_ask_metadata(

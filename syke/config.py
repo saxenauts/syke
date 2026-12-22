@@ -71,6 +71,12 @@ def _env_int(var: str, cfg_val: int) -> int:
     return int(env) if env else cfg_val
 
 
+def _env_float(var: str, cfg_val: float) -> float:
+    """Return env var as float if set, else config value."""
+    env = os.getenv(var)
+    return float(env) if env else float(cfg_val)
+
+
 # ── Agent settings ─────────────────────────────────────────────────────────
 
 
@@ -114,6 +120,10 @@ if SYNC_THINKING_LEVEL not in THINKING_LEVELS:
 
 # Daemon
 DAEMON_INTERVAL: int = _env_int("SYKE_DAEMON_INTERVAL", CFG.daemon.interval)
+
+# Provider-agnostic monthly spend cap (USD across all providers; 0 = unlimited)
+MONTHLY_BUDGET_USD: float = _env_float("SYKE_MONTHLY_BUDGET_USD", CFG.budget.monthly_usd)
+BUDGET_PERIOD_START: str = _env_str("SYKE_BUDGET_PERIOD_START", CFG.budget.period_start) or ""
 
 # Web UI server (read-only timeline / memex / memory / trace viewer)
 WEB_PORT: int = _env_int("SYKE_WEB_PORT", 8765)

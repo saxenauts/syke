@@ -480,9 +480,25 @@ func (ph *PushHub) buildVapidAuthHeader(audience string) (string, error) {
 }
 
 // NotifyGiftWrap triggers an asynchronous zero-plaintext VAPID push tick to each
-// subscribed offline allowlisted recipient tagged via #p on a kind:1059 event.
+// subscribed offline allowlisted recipient tagged via #p on a kind:1059 event
+// ONLY when the sender explicitly opted into waking the recipient via an outer
+// ["push", "1"] tag. Silent background sync (peer/note, page refreshes,
+// streaming deltas, roster updates) omits that tag and never buzzes the phone.
 func (ph *PushHub) NotifyGiftWrap(evt nostr.Event) {
 	if ph == nil || evt.Kind != 1059 {
+		return
+	}
+	wantsPush := false
+	for _, tag := range evt.Tags {
+		if len(tag) >= 2 && tag[0] == "push" {
+			v := strings.ToLower(strings.TrimSpace(tag[1]))
+			if v != "" && v != "0" && v != "false" {
+				wantsPush = true
+				break
+			}
+		}
+	}
+	if !wantsPush {
 		return
 	}
 	seenTargets := make(map[string]struct{})

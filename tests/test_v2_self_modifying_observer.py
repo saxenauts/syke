@@ -330,8 +330,8 @@ def test_wake_outbox_clear_on_failure_and_dispatch_on_commit(tmp_path: Path) -> 
         machine_name="garuda",
         thread_manager=tm,
         worker_manager=_FakeWM(),
-        page_save_fn=lambda req: (saved_pages.append(req) or {"id": "abc123", "title": req["title"]}),
-        push_thread_fn=lambda tid, **_kw: (pushed_threads.append(tid) or 1),
+        page_save_fn=lambda req: saved_pages.append(req) or {"id": "abc123", "title": req["title"]},
+        push_thread_fn=lambda tid, **_kw: pushed_threads.append(tid) or 1,
         home=tmp_path,
     )
     assert rep["dispatched"] == MAX_WAKE_ACTIONS_PER_CYCLE
@@ -377,3 +377,285 @@ def test_viewer_sw_mirror_and_update_config_card_wiring() -> None:
         text = js_path.read_text(encoding="utf-8")
         assert 'case "update_config":' in text
         assert "Config Update" in text
+
+
+# ── 6. Provider-agnostic monthly spend cap & compact pairing invite ─────────
+
+
+def _write_pi_session(
+    sessions_dir: Path,
+    filename: str,
+    *,
+    session_name: str,
+    turns: list[tuple[str, str, float]],
+) -> Path:
+    lines = [
+        json.dumps(
+            {"type": "session", "id": filename.replace(".jsonl", ""), "timestamp": turns[0][0]}
+        ),
+        json.dumps({"type": "session_info", "name": session_name, "timestamp": turns[0][0]}),
+    ]
+    for ts, provider, cost in turns:
+        lines.append(
+            json.dumps(
+                {
+                    "type": "message",
+                    "timestamp": ts,
+                    "message": {
+                        "role": "assistant",
+                        "provider": provider,
+                        "model": "test-model",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "usage": {"input": 100, "output": 50, "cost": {"total": cost}},
+                    },
+                }
+            )
+        )
+    path = sessions_dir / filename
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_monthly_budget_aggregates_all_providers_period_start_and_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from syke import config as syke_config
+    from syke.config_file import load_config
+    from syke.llm.runtime_control import update_config_value
+    from syke.runtime.budget import (
+        budget_exceeded_message,
+        maybe_emit_budget_alert,
+        monthly_spend_status,
+    )
+    from syke.runtime.threads import ThreadManager
+
+    monkeypatch.setenv("SYKE_TIMEZONE", "UTC")
+    monkeypatch.setattr(syke_config, "SYKE_TIMEZONE", "UTC")
+    monkeypatch.delenv("SYKE_IGNORE_BUDGET", raising=False)
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    _write_pi_session(
+        sessions,
+        "2026-12-10T01-00-00-000Z_s1.jsonl",
+        session_name="syke:synthesis:c1",
+        turns=[("2026-12-10T01:00:00Z", "opencode-go", 55.0)],
+    )
+    _write_pi_session(
+        sessions,
+        "2026-12-22T10-00-00-000Z_s2.jsonl",
+        session_name="syke:ask:a1",
+        turns=[
+            ("2026-12-22T10:00:00Z", "google", 30.0),
+            ("2026-12-22T11:00:00Z", "anthropic", 20.0),
+        ],
+    )
+    _write_pi_session(
+        sessions,
+        "2026-11-28T10-00-00-000Z_prev.jsonl",
+        session_name="syke:synthesis:c0",
+        turns=[("2026-11-28T10:00:00Z", "openai-codex", 99.0)],
+    )
+
+    now_dec = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+    full_month = monthly_spend_status(sessions, now=now_dec, cap_usd=100.0, period_start="")
+    assert full_month["enabled"] is True
+    assert full_month["exceeded"] is True
+    assert full_month["spent_usd"] == 105.0
+    assert full_month["by_provider"] == {"opencode-go": 55.0, "google": 30.0, "anthropic": 20.0}
+    assert "all providers" in budget_exceeded_message(full_month)
+
+    # Mid-month period_start ignores pre-cutover sessions within Dec,
+    # then automatically rolls over to Jan 1 in January.
+    mid_month = monthly_spend_status(
+        sessions, now=now_dec, cap_usd=100.0, period_start="2026-12-22T00:00:00Z"
+    )
+    assert mid_month["spent_usd"] == 50.0
+    assert mid_month["exceeded"] is False
+    assert mid_month["warning_80"] is False
+
+    jan_rollover = monthly_spend_status(
+        sessions,
+        now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+        cap_usd=100.0,
+        period_start="2026-12-22T00:00:00Z",
+    )
+    assert jan_rollover["window_start"].startswith("2027-01-01T00:00:00")
+    assert jan_rollover["spent_usd"] == 0.0
+
+    # Deduped 100% phone alert fires once per window.
+    tm = ThreadManager(tmp_path / "threads.sqlite")
+    pushed: list[str] = []
+    ctrl = tmp_path / "control"
+    lvl1 = maybe_emit_budget_alert(
+        status=full_month,
+        control_dir=ctrl,
+        machine_name="garuda",
+        thread_manager=tm,
+        push_thread_fn=lambda tid: pushed.append(tid),
+    )
+    lvl2 = maybe_emit_budget_alert(
+        status=full_month,
+        control_dir=ctrl,
+        machine_name="garuda",
+        thread_manager=tm,
+        push_thread_fn=lambda tid: pushed.append(tid),
+    )
+    assert lvl1 == "100pct"
+    assert lvl2 is None
+    assert len(pushed) == 1
+
+    # Config roundtrip for budget.monthly_usd and budget.period_start
+    cfg_path = tmp_path / "config.toml"
+    update_config_value("budget.monthly_usd", "100", config_path=cfg_path)
+    update_config_value("budget.period_start", "2026-12-22T00:00:00Z", config_path=cfg_path)
+    loaded = load_config(cfg_path)
+    assert loaded.budget.monthly_usd == 100.0
+    assert loaded.budget.period_start == "2026-12-22T00:00:00Z"
+
+
+def test_pi_ask_enforces_monthly_budget_cap_and_allows_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from syke import config as syke_config
+    from syke.llm.backends import pi_ask
+    from syke.runtime import workspace as ws_mod
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    _write_pi_session(
+        sessions,
+        "2026-12-22T18-00-00-000Z_over.jsonl",
+        session_name="syke:synthesis:over",
+        turns=[(now_iso, "google", 101.0)],
+    )
+    monkeypatch.setattr(ws_mod, "WORKSPACE_ROOT", ws)
+    monkeypatch.setattr(ws_mod, "SESSIONS_DIR", sessions)
+    monkeypatch.setattr(syke_config, "MONTHLY_BUDGET_USD", 100.0)
+    monkeypatch.setattr(syke_config, "BUDGET_PERIOD_START", "")
+    monkeypatch.delenv("SYKE_IGNORE_BUDGET", raising=False)
+
+    answer, meta = pi_ask.pi_ask(None, "alice", "hello")
+    assert "Monthly spend cap reached" in answer
+    assert meta.get("error") == answer
+
+
+def test_pairing_invite_truncates_long_hostname_for_compact_qr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from syke.net.devices import ensure_owner_host_initialized
+    from syke.net.keys import NetworkConfig, save_network_config
+    from syke.net.pairing import PairingInvite, create_pairing_invite
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "socket.gethostname",
+        lambda: "sat12-bq160-2e6f696e-0bb4-4d03-a36a-870628f2b70b-F63148715E01",
+    )
+    ensure_owner_host_initialized(home=tmp_path)
+    save_network_config(NetworkConfig(relay_url="https://relay.mysyke.com"), home=tmp_path)
+
+    inv = create_pairing_invite(home=tmp_path, allow_coadmin=False)
+    code = inv.encode()
+    assert len(code) <= 140
+    assert PairingInvite.decode(code) == inv
+
+
+def test_wrap_envelope_push_tag_is_strictly_opt_in() -> None:
+    from nostr_sdk import Keys
+
+    from syke.net.protocol import unwrap_gift_wrap, wrap_envelope
+
+    sender = Keys.generate()
+    receiver = Keys.generate()
+    env = {"proto": "syke.protocol.v2", "type": "peer/note", "payload": {"summary": "quiet"}}
+
+    silent_gw = wrap_envelope(sender, receiver.public_key().to_hex(), env)
+    silent_tags = json.loads(silent_gw.as_json())["tags"]
+    assert not any(t and t[0] == "push" for t in silent_tags)
+
+    notify_gw = wrap_envelope(sender, receiver.public_key().to_hex(), env, notify=True)
+    notify_tags = json.loads(notify_gw.as_json())["tags"]
+    assert ["push", "1"] in notify_tags
+
+    _sender_hex, unwrapped = unwrap_gift_wrap(receiver, notify_gw)
+    assert unwrapped == env
+
+
+def test_post_ai_self_view_spend_telemetry_and_sw_decrypted_notifications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+    from datetime import UTC, datetime
+
+    from syke import config as syke_config
+    from syke.db import SykeDB
+    from syke.runtime.self_view import build_live_telemetry
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    sessions = tmp_path / "control" / "sessions"
+    sessions.mkdir(parents=True)
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    _write_pi_session(
+        sessions,
+        "2026-12-22T18-00-00-000Z_pace.jsonl",
+        session_name="syke:synthesis:pace",
+        turns=[(now_iso, "google", 42.0), (now_iso, "anthropic", 38.0)],
+    )
+    db = SykeDB(ws / "syke.db")
+    try:
+        db.bind_identity("alice")
+        monkeypatch.setattr(syke_config, "MONTHLY_BUDGET_USD", 100.0)
+        monkeypatch.setattr(syke_config, "BUDGET_PERIOD_START", "")
+        live = build_live_telemetry(
+            db,
+            "alice",
+            workspace_root=ws,
+            session_dir=sessions,
+            home=tmp_path,
+        )
+        assert "Monthly spend: $80.00 / $100.00 (80%) across all providers" in live
+        assert "google $42.00" in live
+        assert "anthropic $38.00" in live
+        assert "monthly spend at 80% of $100.00 cap" in live
+    finally:
+        db.close()
+
+    # Verify viewer/sw.js on-device decrypted notification formatting in real Node.js.
+    if shutil.which("node"):
+        repo = Path(__file__).resolve().parent.parent
+        sw_path = str(repo / "viewer" / "sw.js")
+        res = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                (
+                    f"import {{ formatDecryptedNotification }} from {json.dumps(sw_path)};"
+                    'const r1 = formatDecryptedNotification({id:"e1",type:"task/result",payload:{machine:"garuda",context_id:"thr-9",answer:"**Done:** pushed `v0.7.0`."}}, "aa".repeat(32));'
+                    'const r2 = formatDecryptedNotification({id:"e2",type:"thread/sync_res",payload:{machine:"mini",thread:{id:"thr-2",title:"Syke updates"},proposals:[{id:"p1",status:"pending",title:"Update daemon.interval to 1800s"}],messages:[]}}, "bb".repeat(32));'
+                    'const r3 = formatDecryptedNotification({id:"e3",type:"thread/sync_res",payload:{machine:"garuda",thread:{id:"thr-wake-updates",title:"Syke updates"},proposals:[],messages:[{role:"assistant",text:"Monthly spend pacing high."}]}}, "cc".repeat(32));'
+                    "console.log(JSON.stringify({r1, r2, r3}));"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed = json.loads(res.stdout)
+        assert parsed["r1"]["title"] == "Syke · garuda"
+        assert parsed["r1"]["body"] == "Done: pushed v0.7.0."
+        assert parsed["r1"]["threadId"] == "thr-9"
+        assert parsed["r2"]["title"] == "Approve on mini"
+        assert "daemon.interval" in parsed["r2"]["body"]
+        assert parsed["r3"]["title"] == "garuda · Syke updates"
+        assert parsed["r3"]["body"] == "Monthly spend pacing high."

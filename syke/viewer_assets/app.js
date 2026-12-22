@@ -4461,10 +4461,25 @@ async function initPairedPushNotifications(paired) {
     return;
   }
   try {
-    pushRegistration = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
+    pushRegistration = await navigator.serviceWorker.register("./sw.js", {
+      scope: "./",
+      type: "module",
+    });
     navigator.serviceWorker.addEventListener("message", (evt) => {
-      const msgType = evt && evt.data && evt.data.type;
+      const payload = evt && evt.data;
+      const msgType = payload && payload.type;
       if (msgType === "syke_push_wakeup" || msgType === "syke_push_open") {
+        if (msgType === "syke_push_open") {
+          if (payload.senderPubkey) {
+            const targetKey = threadKeyForPeer(payload.senderPubkey);
+            if (askThreadsState && askThreadsState.threads && askThreadsState.threads[targetKey]) {
+              askThreadsState.activeKey = targetKey;
+            }
+          }
+          if (typeof openAskDrawer === "function") {
+            openAskDrawer();
+          }
+        }
         if (appMode === "paired" && reconnectPairedFn) {
           Promise.resolve(reconnectPairedFn({ forceReconnect: false }))
             .then(() => requestThreadSyncForActiveTarget({ force: true }))
@@ -4495,7 +4510,8 @@ if (pushNotifyBtn) {
     updatePushNotifyButton("Updating…", { disabled: true, hidden: false });
     try {
       const reg =
-        pushRegistration || (await navigator.serviceWorker.register("./sw.js", { scope: "./" }));
+        pushRegistration ||
+        (await navigator.serviceWorker.register("./sw.js", { scope: "./", type: "module" }));
       pushRegistration = reg;
       const existingSub = await reg.pushManager.getSubscription();
       if (existingSub && pushSubscribed) {

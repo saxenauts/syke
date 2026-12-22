@@ -29,6 +29,7 @@ timezone = "auto"
 [synthesis]
 [daemon]
 [ask]
+[budget]
 [paths.distribution]
 ```
 
@@ -46,6 +47,7 @@ What does not currently exist as typed `config.toml` sections:
 # Local config (~/.syke/config.toml)
 syke setup config init [--force]
 syke setup config show [--raw | --json]
+syke setup config set <key> <value> [--json]
 syke setup config path
 
 # Network endpoints (~/.syke/network/config.json)
@@ -103,8 +105,19 @@ syke setup pi upgrade [--version latest|<semver>] [--json]
 |---|---|---|---|---|
 | `thinking_level` | `string` | `"high"` | Pi reasoning level for `syke ask`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` (Pi clamps per provider; override per call via `syke ask --thinking <level>`) | `SYKE_ASK_THINKING_LEVEL` |
 | `timeout` | `int` | `600` | One-shot CLI / batch ask timeout in seconds; durable config only, not caller env | none |
-| `interactive_timeout` | `int` | `120` | Interactive web/phone chat turn timeout in seconds; durable config only. Effective interactive turn budget is `min(timeout, interactive_timeout)`. | none |
+| `interactive_timeout` | `int` | `300` | Interactive web/phone/peer chat turn timeout in seconds; durable config only. Effective interactive turn budget is `min(timeout, interactive_timeout)`. | none |
 | `max_parallel` | `int` | `8` | Max concurrent daemon-owned temporary ask workers when the warm runtime is busy (`0` = unlimited) | `SYKE_MAX_PARALLEL_ASKS` |
+
+---
+
+## `[budget]`
+
+Provider-agnostic monthly spend cap computed directly from native Pi JSONL sessions across all configured providers combined.
+
+| Key | Type | Default | Meaning | Env override |
+|---|---|---|---|---|
+| `monthly_usd` | `float` | `0` | Hard monthly USD cap across all providers (`0` = unlimited). Live spend is surfaced in Syke's self-observation so it can notice burn early; at 100%, wakes, workers, and new asks pause cleanly with a single factual alert (bypass for one-off CLI runs with `SYKE_IGNORE_BUDGET=1`). | `SYKE_MONTHLY_BUDGET_USD` |
+| `period_start` | `string` | `""` | Optional ISO-8601 UTC start timestamp within the current month; automatically rolls over to the 1st of each new calendar month. | `SYKE_BUDGET_PERIOD_START` |
 
 ---
 

@@ -321,6 +321,11 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
           description:
             "Wait synchronously for completion (defaults to false in interactive chat — keep false in live chat so you reply immediately and the worker pushes its result back into the thread when done; defaults to true in one-shot CLI).",
         },
+        notify: {
+          type: "boolean",
+          description:
+            "If true, wake the user's paired phone with a push notification when this background worker finishes (default false — stay silent for routine sub-investigations and set true only when the user wants a ping on completion).",
+        },
       },
       required: ["task"],
     },
@@ -360,6 +365,7 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
           untrusted: Boolean(params?.untrusted),
           on_peer: onPeer || undefined,
           wait,
+          notify: Boolean(params?.notify),
           thread_id: ctx?.threadId || undefined,
           space_id: ctx?.spaceId || undefined,
           hop_count: Number.isFinite(currentHop) ? currentHop : 0,
@@ -395,7 +401,7 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
     name: "syke_runtime",
     label: "Runtime Control",
     description:
-      "Inspect the active provider, model, thinking level, config timeouts/intervals, live provider /models catalog + Pi catalog, and Pi runtime version (read-only, zero secrets), or create a human-approved card in chat to switch models, update Syke config (ask.interactive_timeout, ask.timeout, ask.thinking_level, ask.max_parallel, synthesis.thinking_level, synthesis.timeout, daemon.interval), add a custom provider/cluster, start OAuth login, or upgrade Pi. Proposals never take effect until the user approves them in the card; never ask the user to paste API keys in chat (set needs_api_key: true instead).",
+      "Inspect the active provider, model, thinking level, config timeouts/intervals, monthly spend vs cap across all providers, live provider /models catalog + Pi catalog, and Pi runtime version (read-only, zero secrets), or create a human-approved card in chat to switch models, update Syke config (ask.interactive_timeout, ask.timeout, ask.thinking_level, ask.max_parallel, synthesis.thinking_level, synthesis.timeout, daemon.interval, budget.monthly_usd), add a custom provider/cluster, start OAuth login, or upgrade Pi. Proposals never take effect until the user approves them in the card; never ask the user to paste API keys in chat (set needs_api_key: true instead).",
     parameters: {
       type: "object",
       properties: {

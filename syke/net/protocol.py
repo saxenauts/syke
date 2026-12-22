@@ -14,6 +14,7 @@ from nostr_sdk import (
     Keys,
     Kind,
     PublicKey,
+    Tag,
     UnwrappedGift,
     nip59_make_gift_wrap,
 )
@@ -365,12 +366,18 @@ def wrap_envelope(
     envelope: dict[str, Any],
     *,
     expiration_s: int | None = None,
+    notify: bool = False,
 ) -> Event:
     """Encrypt ``envelope`` inside a NIP-59 gift wrap (kind:1059) addressed to receiver.
 
     NIP-59 fuzzes outer created_at up to -48h, so we only pass a NIP-40 expiration
     when it comfortably exceeds 48h; exact envelope freshness is enforced inside
     validate_envelope_on_dequeue() via sent_at + ttl_s.
+
+    Pass ``notify=True`` ONLY for explicit user-attention events (finished chat reply,
+    completed background worker, pending approval card, or proactive alert) so the
+    blind relay adds a zero-plaintext ``["push", "1"]`` wake-up hint instead of
+    buzzing the user's phone on routine background sync.
     """
     rumor = EventBuilder(
         Kind(14),
@@ -378,6 +385,14 @@ def wrap_envelope(
     ).finalize_unsigned(sender_keys.public_key())
     exp = timedelta(seconds=expiration_s) if expiration_s and expiration_s >= 7 * 86400 else None
     receiver = PublicKey.parse(receiver_pubkey_hex)
+    if notify:
+        return nip59_make_gift_wrap(
+            sender_keys,
+            receiver,
+            rumor,
+            exp,
+            [Tag.parse(["push", "1"])],
+        )
     return nip59_make_gift_wrap(sender_keys, receiver, rumor, exp)
 
 

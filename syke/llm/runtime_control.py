@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -21,6 +22,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -128,6 +130,22 @@ CONFIG_UPDATE_SPECS: dict[str, dict[str, Any]] = {
         "max": 86400,
         "attr": "DAEMON_INTERVAL",
         "unit": "s",
+    },
+    "budget.monthly_usd": {
+        "section": "budget",
+        "key": "monthly_usd",
+        "type": "float",
+        "min": 0.0,
+        "max": 100000.0,
+        "attr": "MONTHLY_BUDGET_USD",
+        "unit": " USD/mo",
+    },
+    "budget.period_start": {
+        "section": "budget",
+        "key": "period_start",
+        "type": "iso_or_empty",
+        "attr": "BUDGET_PERIOD_START",
+        "unit": "",
     },
 }
 
@@ -1103,6 +1121,13 @@ def inspect_runtime_state(
     ask_thinking, synth_thinking = _read_live_thinking_levels()
     installed_pi = get_installed_pi_version()
     pi_update = check_pi_updates() if check_pi_updates_flag else None
+    monthly_spend: dict[str, Any] | None = None
+    try:
+        from syke.runtime.budget import monthly_spend_status
+
+        monthly_spend = monthly_spend_status()
+    except Exception:
+        monthly_spend = None
 
     return {
         "ok": True,
@@ -1130,6 +1155,9 @@ def inspect_runtime_state(
             "ask_max_parallel": syke_config.ASK_MAX_PARALLEL,
             "synthesis_timeout_s": syke_config.SYNC_TIMEOUT,
             "daemon_interval_s": syke_config.DAEMON_INTERVAL,
+            "monthly_budget_usd": syke_config.MONTHLY_BUDGET_USD,
+            "budget_period_start": syke_config.BUDGET_PERIOD_START,
+            "monthly_spend": monthly_spend,
             "editable_config_keys": sorted(CONFIG_UPDATE_SPECS),
         },
         "pi_version": installed_pi,
@@ -1275,8 +1303,10 @@ def validate_and_normalize_proposal(
         prev_val = getattr(syke_config, spec["attr"], None)
         unit = spec["unit"]
         val_display = f"{parsed_val}{unit}" if unit else str(parsed_val)
-        prev_display = f"{prev_val}{unit}" if (prev_val is not None and unit) else (
-            str(prev_val) if prev_val is not None else ""
+        prev_display = (
+            f"{prev_val}{unit}"
+            if (prev_val is not None and unit)
+            else (str(prev_val) if prev_val is not None else "")
         )
         clean = {
             "config_key": cfg_key,
@@ -1319,7 +1349,7 @@ def validate_and_normalize_proposal(
 # ---------------------------------------------------------------------------
 
 
-def _validate_config_update_value(config_key: str, raw_value: Any) -> int | str:
+def _validate_config_update_value(config_key: str, raw_value: Any) -> int | float | str:
     spec = CONFIG_UPDATE_SPECS.get(config_key)
     if spec is None:
         valid = ", ".join(sorted(CONFIG_UPDATE_SPECS))
@@ -1327,6 +1357,32 @@ def _validate_config_update_value(config_key: str, raw_value: Any) -> int | str:
     kind = spec["type"]
     if kind == "thinking":
         return _validate_thinking_level(raw_value)
+    if kind == "iso_or_empty":
+        clean = "" if raw_value is None else str(raw_value).strip()
+        if not clean:
+            return ""
+        try:
+            datetime.fromisoformat(clean.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(
+                f"{config_key} must be an ISO-8601 timestamp (e.g. 2026-12-22T00:00:00Z) or empty"
+            ) from exc
+        return clean
+    if kind == "float":
+        if isinstance(raw_value, bool):
+            raise ValueError(f"Invalid number for {config_key}: {raw_value!r}")
+        try:
+            fval = float(
+                raw_value if isinstance(raw_value, (int, float)) else str(raw_value).strip()
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid number for {config_key}: {raw_value!r}") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"{config_key} must be a finite number")
+        lo, hi = float(spec["min"]), float(spec["max"])
+        if fval < lo or fval > hi:
+            raise ValueError(f"{config_key} must be between {lo:g} and {hi:g} (got {fval:g})")
+        return round(fval, 2)
     if isinstance(raw_value, bool):
         raise ValueError(f"Invalid integer for {config_key}: {raw_value!r}")
     if isinstance(raw_value, int):
@@ -1346,14 +1402,21 @@ def update_config_value(
     raw_value: Any,
     *,
     config_path: Path | None = None,
-) -> tuple[Path, int | str]:
+) -> tuple[Path, int | float | str]:
     """Atomically update an allowlisted key in ~/.syke/config.toml and live syke.config."""
     clean_key = str(config_key or "").strip()
     parsed_val = _validate_config_update_value(clean_key, raw_value)
     spec = CONFIG_UPDATE_SPECS[clean_key]
     section = str(spec["section"])
     toml_key = str(spec["key"])
-    rendered_val = f'"{parsed_val}"' if isinstance(parsed_val, str) else str(parsed_val)
+    if isinstance(parsed_val, str):
+        rendered_val = json.dumps(parsed_val)
+    elif isinstance(parsed_val, float):
+        rendered_val = (
+            f"{parsed_val:.2f}".rstrip("0").rstrip(".") if parsed_val % 1 else str(int(parsed_val))
+        )
+    else:
+        rendered_val = str(parsed_val)
     target = config_path or config_file.CONFIG_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1423,7 +1486,15 @@ def update_config_value(
         new_text = "".join(out_lines)
 
     parsed = tomllib.loads(new_text)
-    if parsed.get(section, {}).get(toml_key) != parsed_val:
+    loaded_val = parsed.get(section, {}).get(toml_key)
+    matches = (
+        isinstance(loaded_val, (int, float))
+        and not isinstance(loaded_val, bool)
+        and float(loaded_val) == float(parsed_val)
+        if isinstance(parsed_val, float)
+        else loaded_val == parsed_val
+    )
+    if not matches:
         raise RuntimeError(f"Failed to verify updated [{section}] {toml_key} in config.toml")
 
     fd, tmp_path = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")

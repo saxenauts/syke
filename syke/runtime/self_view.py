@@ -781,6 +781,31 @@ def build_live_telemetry(
     )
     lines.extend(["", "## Recent runs", "", *recent_lines])
 
+    budget_attention: str | None = None
+    try:
+        from syke import config as syke_config
+
+        cap_usd = float(getattr(syke_config, "MONTHLY_BUDGET_USD", 0.0) or 0.0)
+        if cap_usd > 0.0:
+            from syke.runtime.budget import monthly_spend_status
+
+            bstat = monthly_spend_status(session_dir=sessions_path)
+            spent = float(bstat.get("spent_usd") or 0.0)
+            pct = float(bstat.get("pct_used") or 0.0)
+            by_prov = bstat.get("by_provider") or {}
+            prov_text = ", ".join(f"{k} ${float(v):.2f}" for k, v in list(by_prov.items())[:4])
+            prov_suffix = f" ({prov_text})" if prov_text else ""
+            lines.append(
+                f"- Monthly spend: ${spent:.2f} / ${cap_usd:.2f} ({pct:.0f}%) "
+                f"across all providers{prov_suffix}."
+            )
+            if bstat.get("exceeded"):
+                budget_attention = f"monthly spend cap reached (${spent:.2f} / ${cap_usd:.2f})"
+            elif pct >= 75.0:
+                budget_attention = f"monthly spend at {pct:.0f}% of ${cap_usd:.2f} cap"
+    except Exception:
+        pass
+
     attention: list[str] = []
     if failed_latest is not None:
         attention.append(
@@ -794,6 +819,8 @@ def build_live_telemetry(
         attention.append("workspace over its limit")
     if runtime_over:
         attention.append("runtime over its limit")
+    if budget_attention:
+        attention.append(budget_attention)
     lines.extend(["", f"Needs attention: {'; '.join(attention) if attention else 'none'}."])
     return "\n".join(lines)
 

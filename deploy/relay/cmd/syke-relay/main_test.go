@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -806,5 +807,126 @@ func TestBlobPrefixServesUploadedBlobDirectly(t *testing.T) {
 	}
 	if got := getRec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
 		t.Fatalf("expected Access-Control-Allow-Origin=*, got %q", got)
+	}
+}
+
+func TestRelayOnCountRequiresAuthAndAllowlist(t *testing.T) {
+	ownerSK := nostr.Generate()
+	ownerPK := nostr.GetPublicKey(ownerSK)
+	strangerSK := nostr.Generate()
+
+	ts := httptest.NewUnstartedServer(nil)
+	cfg := testConfig(t, ownerPK.Hex())
+	cfg.RelayDomain = ts.Listener.Addr().String()
+	handler, evDB, _, _, cleanup, err := buildServer(cfg)
+	if err != nil {
+		t.Fatalf("buildServer: %v", err)
+	}
+	defer cleanup()
+	ts.Config.Handler = handler
+	ts.Start()
+	defer ts.Close()
+
+	// Seed one event so an authorized COUNT has something to count.
+	seed := nostr.Event{
+		Kind:      1059,
+		CreatedAt: nostr.Now(),
+		Content:   "ciphertext",
+	}
+	if err := seed.Sign(ownerSK); err != nil {
+		t.Fatal(err)
+	}
+	if err := evDB.SaveEvent(seed); err != nil {
+		t.Fatal(err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Unauthenticated COUNT must be rejected with auth-required notice and return 0.
+	unauthNotices := make(chan string, 4)
+	unauthRelay, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{
+		NoticeHandler: func(_ *nostr.Relay, notice string) {
+			unauthNotices <- notice
+		},
+	})
+	if err != nil {
+		t.Fatalf("unauth connect: %v", err)
+	}
+	defer unauthRelay.Close()
+	if cnt, _, err := unauthRelay.Count(ctx, nostr.Filter{Kinds: []nostr.Kind{1059}}, nostr.SubscriptionOptions{}); err == nil {
+		if cnt != 0 {
+			t.Fatalf("expected unauthenticated COUNT=0, got %d", cnt)
+		}
+		select {
+		case notice := <-unauthNotices:
+			if !strings.Contains(strings.ToLower(notice), "auth-required") {
+				t.Fatalf("expected auth-required notice, got %q", notice)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("expected auth-required notice for unauthenticated COUNT")
+		}
+	} else if !strings.Contains(strings.ToLower(err.Error()), "auth-required") {
+		t.Fatalf("expected auth-required error, got %v", err)
+	}
+
+	// 2. Authenticated stranger (not allowlisted) must be rejected with restricted.
+	strangerNotices := make(chan string, 4)
+	strangerRelay, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{
+		NoticeHandler: func(_ *nostr.Relay, notice string) {
+			strangerNotices <- notice
+		},
+	})
+	if err != nil {
+		t.Fatalf("stranger connect: %v", err)
+	}
+	defer strangerRelay.Close()
+	// First COUNT triggers khatru.RequestAuth(ctx) so the server sends an AUTH challenge.
+	_, _, _ = strangerRelay.Count(ctx, nostr.Filter{Kinds: []nostr.Kind{1059}}, nostr.SubscriptionOptions{})
+	select {
+	case <-strangerNotices:
+	case <-time.After(1 * time.Second):
+	}
+	if err := strangerRelay.Auth(ctx, func(_ context.Context, evt *nostr.Event) error {
+		return evt.Sign(strangerSK)
+	}); err != nil {
+		t.Fatalf("stranger NIP-42 auth failed: %v", err)
+	}
+	if cnt, _, err := strangerRelay.Count(ctx, nostr.Filter{Kinds: []nostr.Kind{1059}}, nostr.SubscriptionOptions{}); err == nil {
+		if cnt != 0 {
+			t.Fatalf("expected stranger COUNT=0, got %d", cnt)
+		}
+		select {
+		case notice := <-strangerNotices:
+			if !strings.Contains(strings.ToLower(notice), "restricted") {
+				t.Fatalf("expected restricted notice for stranger, got %q", notice)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("expected restricted notice for stranger COUNT")
+		}
+	} else if !strings.Contains(strings.ToLower(err.Error()), "restricted") {
+		t.Fatalf("expected restricted error for stranger, got %v", err)
+	}
+
+	// 3. Allowlisted owner succeeds and observes the seeded event count.
+	ownerRelay, err := nostr.RelayConnect(ctx, wsURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatalf("owner connect: %v", err)
+	}
+	defer ownerRelay.Close()
+	_, _, _ = ownerRelay.Count(ctx, nostr.Filter{Kinds: []nostr.Kind{1059}}, nostr.SubscriptionOptions{})
+	if err := ownerRelay.Auth(ctx, func(_ context.Context, evt *nostr.Event) error {
+		return evt.Sign(ownerSK)
+	}); err != nil {
+		t.Fatalf("owner NIP-42 auth failed: %v", err)
+	}
+	cnt, _, err := ownerRelay.Count(ctx, nostr.Filter{Kinds: []nostr.Kind{1059}}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("owner COUNT failed: %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("expected owner COUNT=1, got %d", cnt)
 	}
 }

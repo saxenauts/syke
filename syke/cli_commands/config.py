@@ -95,6 +95,10 @@ def config_show(ctx: click.Context, raw: bool, use_json: bool) -> None:
                         "interactive_timeout_s": c.INTERACTIVE_ASK_TIMEOUT,
                     },
                     "daemon": {"interval_s": c.DAEMON_INTERVAL},
+                    "budget": {
+                        "monthly_usd": c.MONTHLY_BUDGET_USD,
+                        "period_start": c.BUDGET_PERIOD_START,
+                    },
                     "identity": {
                         "user": c.DEFAULT_USER,
                         "timezone": tz_display,
@@ -157,6 +161,16 @@ def config_show(ctx: click.Context, raw: bool, use_json: bool) -> None:
         "Daemon",
         {"interval": f"{c.DAEMON_INTERVAL}s ({c.DAEMON_INTERVAL // 60} min)"},
     )
+    budget_fields = {
+        "monthly cap": (
+            f"${c.MONTHLY_BUDGET_USD:.2f}/mo (all providers)"
+            if c.MONTHLY_BUDGET_USD > 0
+            else "unlimited"
+        )
+    }
+    if c.BUDGET_PERIOD_START:
+        budget_fields["period start"] = c.BUDGET_PERIOD_START
+    render_kv_section("Budget", budget_fields)
     render_kv_section(
         "Network",
         {

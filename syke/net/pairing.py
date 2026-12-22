@@ -183,10 +183,16 @@ def create_pairing_invite(
         cfg.ws_relays[0] if cfg.ws_relays else "wss://relay.mysyke.com"
     )
     this_dev = state["this_device"]
+    raw_name = str(this_dev.get("name") or "syke-host").strip() or "syke-host"
+    # Keep invite host label compact (<= 20 UTF-8 bytes) so sp2_ codes stay
+    # <= 140 chars and QR density stays low even on long UUID/FQDN hostnames.
+    compact_name = raw_name.encode("utf-8")[:20].decode("utf-8", errors="ignore").strip()
+    if not compact_name:
+        compact_name = "syke-host"
     return PairingInvite(
         owner_pubkey=str(state["owner_pubkey"]),
         host_pubkey=str(this_dev["pubkey"]),
-        host_name=str(this_dev.get("name") or "syke-host"),
+        host_name=compact_name,
         relay_ws=relay_ws,
         relay_http=cfg.relay_url,
         nonce=secrets.token_hex(8),

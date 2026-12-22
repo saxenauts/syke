@@ -238,9 +238,8 @@ def dispatch_wake_outbox(
                 if len(text) > MAX_THREAD_POST_CHARS:
                     text = text[: MAX_THREAD_POST_CHARS - 1].rstrip() + "…"
                 target_tid = str(payload.get("thread_id") or "").strip() or WAKE_UPDATES_THREAD_ID
-                title = (
-                    str(payload.get("title") or "").strip()[:120]
-                    or (WAKE_UPDATES_THREAD_TITLE if target_tid == WAKE_UPDATES_THREAD_ID else "")
+                title = str(payload.get("title") or "").strip()[:120] or (
+                    WAKE_UPDATES_THREAD_TITLE if target_tid == WAKE_UPDATES_THREAD_ID else ""
                 )
                 notify = bool(payload.get("notify", True))
 
@@ -292,7 +291,9 @@ def dispatch_wake_outbox(
                     )
                 pushed = 0
                 if notify and callable(push_thread_fn):
-                    pushed = int(push_thread_fn(target_tid, include_threads_list=True) or 0)
+                    pushed = int(
+                        push_thread_fn(target_tid, include_threads_list=True, notify=True) or 0
+                    )
                 report["actions"].append(
                     {"type": "thread_post", "thread_id": target_tid, "pushed_peers": pushed}
                 )
@@ -357,6 +358,7 @@ def dispatch_wake_outbox(
                     thread_id=target_tid,
                     on_peer=on_peer,
                     wait=False,
+                    notify=bool(payload.get("notify", False)),
                     worker_depth=1,
                     hop_count=0,
                     remote_readonly=False,

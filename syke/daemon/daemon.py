@@ -345,8 +345,42 @@ class SykeDaemon:
         return health
 
     def _synthesize(self, db) -> dict[str, object]:
+        from syke import config as syke_config
         from syke.llm.backends.pi_synthesis import pi_synthesize
         from syke.source_selection import get_selected_sources
+
+        # Enforce provider-agnostic monthly spend cap before launching a wake.
+        if float(getattr(syke_config, "MONTHLY_BUDGET_USD", 0.0) or 0.0) > 0.0:
+            try:
+                from syke.config import user_control_dir
+                from syke.runtime.budget import (
+                    budget_exceeded_message,
+                    maybe_emit_budget_alert,
+                    monthly_spend_status,
+                )
+
+                budget_status = monthly_spend_status()
+                if budget_status.get("exceeded") and budget_status.get("enforced"):
+                    try:
+                        maybe_emit_budget_alert(
+                            status=budget_status,
+                            control_dir=user_control_dir(self.user_id),
+                            machine_name=_resolve_machine_name(),
+                            thread_manager=self._ensure_thread_manager(),
+                            push_thread_fn=self._push_thread_sync_to_remotes,
+                        )
+                    except Exception:
+                        logger.debug("Budget alert notification skipped", exc_info=True)
+                    msg = budget_exceeded_message(budget_status)
+                    logger.warning("%s", msg, extra={"tag": "SYNTH"})
+                    return {
+                        "status": "skipped",
+                        "reason": "monthly_budget_reached",
+                        "error": msg,
+                        "budget": budget_status,
+                    }
+            except Exception as exc:
+                logger.debug("Monthly budget check skipped: %s", exc, extra={"tag": "SYNTH"})
 
         SYNTHESIS_TIMEOUT = 600  # 10 minutes
         if not self._runtime_lock.acquire(timeout=SYNTHESIS_TIMEOUT):
@@ -1175,6 +1209,7 @@ class SykeDaemon:
         thread_id: str,
         *,
         include_threads_list: bool = True,
+        notify: bool = False,
     ) -> int:
         tm = self._thread_manager
         if tm is None or not thread_id:
@@ -1188,6 +1223,7 @@ class SykeDaemon:
                 thread_manager=tm,
                 on_outbox_ready=poke,
                 include_threads_list=include_threads_list,
+                notify=notify,
             )
         except Exception as exc:
             logger.debug(
@@ -1300,7 +1336,11 @@ class SykeDaemon:
                 "message": msg,
             },
         )
-        self._push_thread_sync_to_remotes(rec.thread_id, include_threads_list=True)
+        self._push_thread_sync_to_remotes(
+            rec.thread_id,
+            include_threads_list=True,
+            notify=bool(getattr(rec, "notify", False)),
+        )
 
     def _ensure_worker_manager(self):
         if self._worker_manager is None:
@@ -1412,6 +1452,7 @@ class SykeDaemon:
             untrusted=untrusted,
             on_peer=on_peer,
             wait=bool(request.get("wait", False)),
+            notify=bool(request.get("notify", False)),
             hop_count=int(request.get("hop_count") or 0),
             visited_pubkeys=list(request.get("visited_pubkeys") or ()),
             worker_depth=token_worker_depth,
@@ -1459,7 +1500,8 @@ class SykeDaemon:
             except Exception as exc:
                 logger.debug("Failed to publish proposal_update SSE for %s: %s", pid, exc)
         if push_remotes and tid:
-            self._push_thread_sync_to_remotes(tid, include_threads_list=False)
+            is_pending = str(proposal.get("status") or "").strip().lower() == "pending"
+            self._push_thread_sync_to_remotes(tid, include_threads_list=False, notify=is_pending)
 
     def _on_remote_proposals(
         self,

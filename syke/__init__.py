@@ -1,3 +1,3 @@
 """Syke — Local memory for your AI tools."""
 
-__version__ = "0.6.3"
+__version__ = "0.7.0"

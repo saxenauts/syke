@@ -139,6 +139,7 @@ class WorkerRecord:
     status_message: str = "Starting…"
     summary: str = ""
     error: str | None = None
+    notify: bool = False
     delivered_to_thread: bool = False
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -305,6 +306,7 @@ class WorkerManager:
         untrusted: bool = False,
         on_peer: str | None = None,
         wait: bool = False,
+        notify: bool = False,
         hop_count: int = 0,
         visited_pubkeys: tuple[str, ...] | list[str] = (),
         worker_depth: int = 0,
@@ -322,6 +324,15 @@ class WorkerManager:
         peer_name = str(on_peer).strip() if isinstance(on_peer, str) and on_peer.strip() else None
         if peer_name and hop_count >= 2:
             raise PermissionError("Nested peer delegation hop limit reached (max 2 hops)")
+
+        from syke import config as syke_config
+
+        if float(getattr(syke_config, "MONTHLY_BUDGET_USD", 0.0) or 0.0) > 0.0:
+            from syke.runtime.budget import budget_exceeded_message, monthly_spend_status
+
+            budget_status = monthly_spend_status()
+            if budget_status.get("exceeded") and budget_status.get("enforced"):
+                raise RuntimeError(budget_exceeded_message(budget_status))
 
         effective_remote_readonly = bool(remote_readonly)
         effective_untrusted = bool(untrusted or (effective_remote_readonly and not peer_name))
@@ -377,6 +388,7 @@ class WorkerManager:
             task=clean_task,
             target_peer=peer_name,
             space_id=effective_space_id,
+            notify=bool(notify),
             status="running",
             status_message=f"Asking {peer_name}…" if peer_name else "Working in background…",
         )

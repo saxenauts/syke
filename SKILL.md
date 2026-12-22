@@ -8,7 +8,7 @@ description: >-
   `syke memex` or `syke ask` (`--on <peer>`); when persisting milestones via `syke record`; or
   when saving a user-requested HTML page via `syke page save`. Never auto-run `syke share`
   without explicit user instruction and confirmation.
-version: 0.6.3
+version: 0.7.0
 author: saxenauts
 license: AGPL-3.0-only
 metadata:

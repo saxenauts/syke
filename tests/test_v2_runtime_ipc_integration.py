@@ -513,24 +513,26 @@ def test_rpc_stream_idle_stall_watchdog_paused_during_active_tool_execution() ->
     r_fd, w_fd = os.pipe()
     reader = os.fdopen(r_fd, "r", encoding="utf-8")
     writer = os.fdopen(w_fd, "w", encoding="utf-8")
-    stream = RpcEventStream(reader, idle_timeout_s=0.12)
+    # Write tool_execution_start before starting the stream so CI thread-scheduling
+    # latency on loaded macOS runners cannot trip the watchdog before the tool starts.
+    writer.write(
+        json.dumps(
+            {
+                "type": "tool_execution_start",
+                "toolCallId": "call_long_1",
+                "toolName": "bash",
+                "args": {"command": "sleep 0.5"},
+            }
+        )
+        + "\n"
+    )
+    writer.flush()
+    stream = RpcEventStream(reader, idle_timeout_s=0.20)
     stream.start()
 
     def _drive_tool_then_settle() -> None:
-        writer.write(
-            json.dumps(
-                {
-                    "type": "tool_execution_start",
-                    "toolCallId": "call_long_1",
-                    "toolName": "bash",
-                    "args": {"command": "sleep 0.35"},
-                }
-            )
-            + "\n"
-        )
-        writer.flush()
         # Silent for >2.5x idle_timeout_s while tool is running!
-        time.sleep(0.32)
+        time.sleep(0.52)
         writer.write(
             json.dumps(
                 {
@@ -563,22 +565,22 @@ def test_rpc_stream_idle_stall_watchdog_triggers_after_tool_ends_and_upstream_st
     r_fd, w_fd = os.pipe()
     reader = os.fdopen(r_fd, "r", encoding="utf-8")
     writer = os.fdopen(w_fd, "w", encoding="utf-8")
-    stream = RpcEventStream(reader, idle_timeout_s=0.12)
+    writer.write(
+        json.dumps(
+            {
+                "type": "tool_execution_start",
+                "toolCallId": "call_2",
+                "toolName": "read",
+            }
+        )
+        + "\n"
+    )
+    writer.flush()
+    stream = RpcEventStream(reader, idle_timeout_s=0.20)
     stream.start()
 
     def _drive_tool_then_hang() -> None:
-        writer.write(
-            json.dumps(
-                {
-                    "type": "tool_execution_start",
-                    "toolCallId": "call_2",
-                    "toolName": "read",
-                }
-            )
-            + "\n"
-        )
-        writer.flush()
-        time.sleep(0.20)
+        time.sleep(0.32)
         writer.write(
             json.dumps(
                 {
@@ -599,8 +601,8 @@ def test_rpc_stream_idle_stall_watchdog_triggers_after_tool_ends_and_upstream_st
         with pytest.raises(TimeoutError, match="Pi upstream stream stalled with no events"):
             stream.wait(timeout=10.0)
         elapsed = time.monotonic() - t0
-        assert elapsed >= 0.30, f"Watchdog fired prematurely during tool run ({elapsed:.2f}s)"
-        assert elapsed < 1.5
+        assert elapsed >= 0.45, f"Watchdog fired prematurely during tool run ({elapsed:.2f}s)"
+        assert elapsed < 2.5
         assert stream.stalled is True
     finally:
         driver.join(timeout=2.0)

@@ -134,9 +134,20 @@ func TestPushHubOnlineSuppressionCoalescingAnd410Pruning(t *testing.T) {
 		t.Fatalf("UpsertSubscription: %v", err)
 	}
 
-	giftEvt := nostr.Event{
+	silentEvt := nostr.Event{
 		Kind: 1059,
 		Tags: nostr.Tags{{"p", phonePK.Hex()}},
+	}
+	giftEvt := nostr.Event{
+		Kind: 1059,
+		Tags: nostr.Tags{{"p", phonePK.Hex()}, {"push", "1"}},
+	}
+
+	// 0. Background sync gift wraps without an explicit ["push", "1"] tag stay silent.
+	hub.NotifyGiftWrap(silentEvt)
+	hub.inflight.Wait()
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 pushes for silent untagged kind:1059, got %d", hits.Load())
 	}
 
 	// 1. Online suppression: while phone has active WS, zero push calls fire.

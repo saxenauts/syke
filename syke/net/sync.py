@@ -1010,6 +1010,7 @@ def queue_envelope_to_peers(
     hop_count: int = 1,
     visited_pubkeys: list[str] | None = None,
     priority: int = 50,
+    notify: bool = False,
     home: Path | None = None,
     relay_http_override: str | None = None,
 ) -> list[str]:
@@ -1043,7 +1044,7 @@ def queue_envelope_to_peers(
             hop_count=hop_count,
             visited_pubkeys=visited_pubkeys,
         )
-        gw = wrap_envelope(dev.keys, target_pk, env)
+        gw = wrap_envelope(dev.keys, target_pk, env, notify=notify)
         outbox.enqueue(
             env["id"],
             target_pk,
@@ -1544,6 +1545,7 @@ def push_thread_sync_to_remotes(
     thread_manager: Any | None = None,
     on_outbox_ready: Callable[[], None] | None = None,
     include_threads_list: bool = True,
+    notify: bool = False,
 ) -> int:
     """Push a sanitized E2EE ``thread/sync_res`` snapshot to active remote subscribers.
 
@@ -1610,6 +1612,7 @@ def push_thread_sync_to_remotes(
         target_pubkeys=active_subs,
         ttl_s=3600,
         priority=15,
+        notify=notify,
         home=home,
     )
     if queued and on_outbox_ready is not None:
@@ -2806,6 +2809,7 @@ def execute_remote_ask_job(
             hop_count=validated.hop_count + 1,
             visited_pubkeys=visited_out,
             priority=20,
+            notify=True,
             home=home,
         )
         if on_outbox_ready is not None:
@@ -2891,11 +2895,7 @@ def execute_remote_ask_job(
 
     revoked_map = state.get("revoked") if isinstance(state.get("revoked"), dict) else {}
     devices_map = state.get("devices") if isinstance(state.get("devices"), dict) else {}
-    sender_dev_info = (
-        devices_map.get(sender_lc)
-        or devices_map.get(validated.sender_pubkey)
-        or {}
-    )
+    sender_dev_info = devices_map.get(sender_lc) or devices_map.get(validated.sender_pubkey) or {}
     sender_peer_kind = (
         str(sender_dev_info.get("peer_kind") or "own_device").strip().lower()
         if isinstance(sender_dev_info, dict)
@@ -3243,6 +3243,7 @@ def execute_remote_ask_job(
                 hop_count=validated.hop_count + 1,
                 visited_pubkeys=visited_out,
                 priority=20,
+                notify=True,
                 home=home,
             )
             if on_outbox_ready is not None:
@@ -3256,9 +3257,7 @@ def execute_remote_ask_job(
             try:
                 is_cancel = active_job.cancel_event.is_set()
                 fallback_status = "canceled" if is_cancel else "error"
-                fallback_text = (
-                    "Stopped." if is_cancel else "Remote ask ended before completing."
-                )
+                fallback_text = "Stopped." if is_cancel else "Remote ask ended before completing."
                 tm.update_message(
                     assistant_msg_id,
                     text=fallback_text,

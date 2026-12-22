@@ -5,8 +5,10 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import math
 import tomllib
 from dataclasses import dataclass, field, fields
+from datetime import datetime
 from pathlib import Path
 from typing import Any, get_origin, get_type_hints
 
@@ -45,6 +47,12 @@ class AskConfig:
     max_parallel: int = 8
 
 
+@dataclass(frozen=True)
+class BudgetConfig:
+    monthly_usd: float = 0.0
+    period_start: str = ""
+
+
 DEFAULT_SKILLS_DIRS: tuple[str, ...] = (
     "~/.agents/skills",
     "~/.pi/agent/skills",
@@ -78,6 +86,7 @@ class SykeConfig:
     synthesis: SynthesisConfig = field(default_factory=SynthesisConfig)
     daemon: DaemonConfig = field(default_factory=DaemonConfig)
     ask: AskConfig = field(default_factory=AskConfig)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
 
 
@@ -101,6 +110,8 @@ def _matches_type(value: object, expected: object) -> bool:
         return type(value) is bool
     if expected is int:
         return type(value) is int
+    if expected is float:
+        return type(value) in (int, float)
     if expected is str:
         return isinstance(value, str)
     if get_origin(expected) is tuple:
@@ -126,6 +137,8 @@ def _build_nested(cls: Any, raw: dict[str, Any]) -> Any:
             value = tuple(value)
         if not _matches_type(value, field_type):
             raise ValueError(f"{cls.__name__}.{py_key} has the wrong type")
+        if field_type is float:
+            value = float(value)
         kwargs[py_key] = value
     return cls(**kwargs)
 
@@ -146,6 +159,7 @@ def _build_config(raw: dict[str, Any]) -> SykeConfig:
         "synthesis": SynthesisConfig,
         "daemon": DaemonConfig,
         "ask": AskConfig,
+        "budget": BudgetConfig,
         "paths": PathsConfig,
     }
     known_keys = {"user", "timezone", *section_map}
@@ -172,6 +186,15 @@ def _build_config(raw: dict[str, Any]) -> SykeConfig:
         raise ValueError(f"config.toml values must be positive: {', '.join(invalid_positive)}")
     if config.ask.max_parallel < 0:
         raise ValueError("config.toml ask.max_parallel cannot be negative")
+    if not math.isfinite(config.budget.monthly_usd) or config.budget.monthly_usd < 0.0:
+        raise ValueError("config.toml budget.monthly_usd must be a non-negative finite number")
+    if config.budget.period_start:
+        try:
+            datetime.fromisoformat(config.budget.period_start.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(
+                "config.toml budget.period_start must be an ISO-8601 timestamp or empty"
+            ) from exc
     if config.synthesis.thinking_level not in THINKING_LEVELS:
         raise ValueError(
             "config.toml synthesis.thinking_level must be one of " + ", ".join(THINKING_LEVELS)
@@ -217,6 +240,7 @@ def load_config(path: Path | None = None) -> SykeConfig:
                 synthesis=cfg.synthesis,
                 daemon=cfg.daemon,
                 ask=cfg.ask,
+                budget=cfg.budget,
                 paths=cfg.paths,
             )
         return cfg
@@ -260,6 +284,10 @@ thinking_level = "high"       # off|minimal|low|medium|high|xhigh|max (Pi clamps
 timeout = 600                 # seconds (one-shot CLI / batch asks)
 interactive_timeout = 300     # seconds (interactive web/phone/peer chat turns)
 max_parallel = 8              # max daemon-owned temporary ask workers (0 = unlimited)
+
+# ── Monthly spend cap (all providers combined) ────────────────────────────
+[budget]
+monthly_usd = 0               # USD/month across all providers combined (0 = unlimited)
 
 # ── Capability installation paths ──────────────────────────────────────────
 [paths.distribution]

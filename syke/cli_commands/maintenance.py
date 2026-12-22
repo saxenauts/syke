@@ -21,7 +21,10 @@ from syke.config import _is_source_install
 def cost(ctx: click.Context, days: int | None, use_json: bool) -> None:
     """Show cumulative LLM cost and token usage from native Pi sessions."""
     from syke.runtime import workspace as workspace_module
+    from syke.runtime.budget import monthly_spend_status
     from syke.runtime.pi_sessions import list_sessions, list_sessions_between
+
+    budget = monthly_spend_status(session_dir=workspace_module.SESSIONS_DIR)
 
     if days is None:
         runs = list_sessions(workspace_module.SESSIONS_DIR, limit=None)
@@ -35,7 +38,16 @@ def cost(ctx: click.Context, days: int | None, use_json: bool) -> None:
 
     if not runs:
         if use_json:
-            click.echo(json.dumps({"total_runs": 0, "total_cost_usd": 0, "runs": []}))
+            click.echo(
+                json.dumps(
+                    {
+                        "total_runs": 0,
+                        "total_cost_usd": 0,
+                        "runs": [],
+                        "monthly_budget": budget,
+                    }
+                )
+            )
         elif days is not None:
             console.print(f"[dim]No metrics in the last {days} day(s).[/dim]")
         else:
@@ -73,6 +85,7 @@ def cost(ctx: click.Context, days: int | None, use_json: bool) -> None:
                     "output_tokens": total_output,
                     "thinking_tokens": 0,
                     "by_operation": by_operation,
+                    "monthly_budget": budget,
                 },
                 indent=2,
             )
@@ -84,6 +97,20 @@ def cost(ctx: click.Context, days: int | None, use_json: bool) -> None:
     console.print(
         f"  Total:  [bold]${total_cost:.4f}[/bold]  ·  {total_tokens:,} tokens  ·  {len(runs)} runs"
     )
+    if budget.get("enabled"):
+        pct = float(budget.get("pct_used") or 0.0)
+        cap_color = (
+            "red" if budget.get("exceeded") else ("yellow" if budget.get("warning_80") else "green")
+        )
+        prov_parts = ", ".join(
+            f"{k} ${float(v):.2f}" for k, v in (budget.get("by_provider") or {}).items()
+        )
+        prov_suffix = f" ({prov_parts})" if prov_parts else ""
+        console.print(
+            f"  Month:  [{cap_color}]${float(budget['spent_usd']):.2f} / "
+            f"${float(budget['cap_usd']):.2f} ({pct:.0f}%)[/{cap_color}]"
+            f" across all providers{prov_suffix}"
+        )
     console.print()
 
     op_table = Table(title="By Operation")

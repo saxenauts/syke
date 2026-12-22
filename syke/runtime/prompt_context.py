@@ -398,13 +398,15 @@ records doesn't mean nothing changed. Bring your picture up to date with what ch
 last run, and keep what you learned doing it. If you are blocked or run out of time, write down \
 the blocker and where the evidence is so the next run can pick it up.
 When a wake finds something that genuinely warrants following up or pinging the person (for \
-example a finished check on a held todo, a time-sensitive blocker, or an HTML page ready for \
-their phone), you may stage up to 3 post-commit JSON files in `outbox/*.json` inside your \
-workspace (`{{"type": "thread_post", "text": "...", "notify": true}}`, \
-`{{"type": "page_save", "path": "...", "title": "..."}}`, or \
-`{{"type": "spawn_worker", "task": "...", "on_peer": "<optional>"}}`). They run only if this \
-wake commits cleanly, and never touch outside-world hosts or public sharing; keep interruptions \
-rare and learn the person's bar in `OPERATING.md`.{records_text}{bootstrap}{extra}
+example a finished check on a held todo, a time-sensitive blocker, burn rate pacing toward the \
+monthly budget cap, or an HTML page ready for their phone), you may stage up to 3 post-commit \
+JSON files in `outbox/*.json` inside your workspace (`{{"type": "thread_post", "text": "...", \
+"notify": true}}`, `{{"type": "page_save", "path": "...", "title": "..."}}`, or \
+`{{"type": "spawn_worker", "task": "...", "on_peer": "<optional>", "notify": false}}`). They run \
+only if this wake commits cleanly, and never touch outside-world hosts or public sharing. Setting \
+`"notify": true` wakes the user's phone and shows the decrypted message you wrote on their lock \
+screen — stay silent by default (`"notify": false`) and learn their interruption bar in \
+`OPERATING.md`.{records_text}{bootstrap}{extra}
 """
 
 

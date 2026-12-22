@@ -2,7 +2,16 @@
 
 All notable changes to Syke are documented here.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-22
+
+### Internal self-modifying observer, opt-in E2EE Web Push & monthly spend cap
+
+- Raised `[ask] interactive_timeout` default to `300` seconds, lifted peer worker wait caps to `300` seconds, preserved partial answers on timeout, and guaranteed remote thread finalization so phone chats never freeze on `"thinking…"`.
+- Granted direct own-device peers (`hop_count <= 1`) scoped `syke_remember` and key-free `page_save` parity from phone/web chat while keeping remote Seatbelt sandboxing and `local_only` Space denies enforced server-side.
+- Added allowlisted internal self-config proposals (`update_config` 1-tap cards) and `syke setup config set <key> <value>` with atomic, comment-preserving `config.toml` writes and live in-memory updates.
+- Added pure-Go RFC 8292 ES256 VAPID zero-plaintext Web Push in `syke-relay` (`GET /push/vapid-public-key`, `PUT`/`DELETE /push/subscribe`) and an ES-module PWA service worker (`viewer/sw.js` + Alerts toggle) that decrypts NIP-59 gift wraps on-device to show the real machine name, decrypted reply/approval/alert snippet, and thread deep link while the relay and APNs/FCM see zero plaintext. Push is strictly opt-in via an outer `["push", "1"]` tag so background sync stays silent and Syke controls interruption judgment (`notify` on `spawn_worker` and `outbox/*.json`).
+- Added a transactional post-commit wake outbox (`workspace/outbox/*.json`, max 3 deduped actions per committed wake, cleared on rollback/failure, blocking public links and `local_only` threads).
+- Added a provider-agnostic monthly spend cap (`[budget] monthly_usd` / `period_start`, computed directly from native Pi JSONL sessions across all providers combined) surfaced into Syke's self-view (`self_view.py`), `syke_runtime inspect`, `syke trust cost`, and `syke setup config show`, with a hard host stop and single factual pause alert at 100%.
 
 ### Own-device encrypted mesh, pairing and pages
 
@@ -29,7 +38,7 @@ All notable changes to Syke are documented here.
 
 - Added the bundled `pi_host.mjs` ESM host (direct Pi bundle boot with the Node V8 compile cache, a `set_turn_context` RPC, and structured `session_before_compact` checkpoints).
 - Added 4 bounded warm Pi pools (`foreground`, `remote_ro`, `worker_ro`, `worker_untrusted`) kept apart from wakes, so a wake never blocks a conversation.
-- Added persistent threads (`~/.syke/control/threads.sqlite`, WAL, mode `0600`), multiplexed SSE (`GET /api/events` with `Last-Event-ID` replay), mid-turn `steer` / `follow_up` / `abort`, and `[ask] interactive_timeout = 120` (`min(timeout, interactive_timeout)`).
+- Added persistent threads (`~/.syke/control/threads.sqlite`, WAL, mode `0600`), multiplexed SSE (`GET /api/events` with `Last-Event-ID` replay), mid-turn `steer` / `follow_up` / `abort`, and `[ask] interactive_timeout = 300` (`min(timeout, interactive_timeout)`).
 - Added 3 native agent tools over the token-scoped read-only socket (`daemon-<user>-ro.sock`): `syke_remember`, `spawn_worker` (`worker_ro`, `worker_untrusted`, `on_peer`, and out-of-band JSONL session forks), and `syke_runtime`.
 - Added Spaces (`~/.syke/spaces.json`, `syke setup spaces list|add|remove|check`, `syke record --space <id>`). A `--local` (`local_only`) Space stays off peers, Blossom uploads, remote sync and steering, and remote tool sandboxes.
 - Syke now reflects on its conversations: wakes see `syke:thread:*` sessions, `skills_fingerprint` reloads the warm pools when `workspace/skills/` changes, and interactive prompts use three cache-stable bands (`syke_self.md`, then `syke_memory`, then a short per-turn `<turn_meta>` tail).
