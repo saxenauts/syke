@@ -171,7 +171,7 @@ class RelayClient:
 
     async def subscribe_pairing(self, pubkey_hexes: list[str]):
         """Open a live subscription for ephemeral kind:21059 pairing events and return stream."""
-        notifs = self.client.notifications()
+        notifs = _BufferedNotificationStream(self.client.notifications())
         pks = [PublicKey.parse(h) for h in pubkey_hexes]
         flt = Filter().kind(Kind(21059)).pubkeys(pks)
         await self.client.subscribe(ReqTarget.auto([flt]))
@@ -186,7 +186,7 @@ class RelayClient:
         since_ts: int | None = None,
     ):
         """Open one persistent live subscription for NIP-59 gift wraps + owner control events."""
-        notifs = self.client.notifications()
+        notifs = _BufferedNotificationStream(self.client.notifications())
         dev_pk = PublicKey.parse(device_pubkey_hex)
         owner_pk = PublicKey.parse(owner_pubkey_hex)
 
@@ -207,14 +207,48 @@ class RelayClient:
             rem = deadline - asyncio.get_running_loop().time()
             if rem <= 0:
                 return None
-            try:
-                item = await asyncio.wait_for(notifs.next(), timeout=rem)
-            except TimeoutError:
-                return None
+            if isinstance(notifs, _BufferedNotificationStream):
+                item = await notifs.next_with_timeout(rem)
+                if item is _TIMEOUT_SENTINEL:
+                    return None
+            else:
+                try:
+                    item = await asyncio.wait_for(notifs.next(), timeout=rem)
+                except TimeoutError:
+                    return None
             if item is None:
                 return None
             if isinstance(item, ClientNotification.NEW_EVENT):
                 return item.event
+
+
+_TIMEOUT_SENTINEL = object()
+
+
+class _BufferedNotificationStream:
+    """Keep one persistent Rust UniFFI `notifs.next()` task alive across timeouts/cancels.
+
+    Using `asyncio.wait_for(notifs.next(), timeout=...)` cancels the UniFFI future on
+    every timeout, which can drop an ephemeral `kind:21059` or live `kind:1059` event
+    that arrived on the Tokio side right at the timeout boundary.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._pending: asyncio.Task[Any] | None = None
+
+    async def next_with_timeout(self, timeout_s: float) -> Any:
+        if self._pending is None:
+            self._pending = asyncio.ensure_future(self._inner.next())
+        done, _ = await asyncio.wait({self._pending}, timeout=timeout_s)
+        if not done:
+            return _TIMEOUT_SENTINEL
+        task = self._pending
+        self._pending = None
+        return task.result()
+
+    async def next(self) -> Any:
+        return await self._inner.next()
 
 
 _NOSTR_LOOP_LOCK = threading.Lock()
