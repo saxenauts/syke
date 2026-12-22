@@ -5302,7 +5302,17 @@ function reconnectSse() {
 }
 
 // ─── Runtime Proposal Approval Cards (Zero innerHTML, Zero Secret Storage) ──
-const PROPOSAL_PARAM_KEYS = ["provider", "model", "thinking_level", "base_url", "api", "target_version"];
+const PROPOSAL_PARAM_KEYS = [
+  "provider",
+  "model",
+  "thinking_level",
+  "base_url",
+  "api",
+  "target_version",
+  "config_key",
+  "config_value",
+  "previous_value",
+];
 const PROPOSAL_TERMINAL_STATUSES = new Set(["applied", "rejected", "failed", "expired"]);
 const PROPOSAL_PEER_PUBKEY_RE = /^[0-9a-f]{64}$/;
 
@@ -5466,6 +5476,8 @@ function proposalActionLabel(action) {
       return "OAuth Sign-In";
     case "upgrade_pi":
       return "Pi Upgrade";
+    case "update_config":
+      return "Config Update";
     default:
       return "Runtime Action";
   }
@@ -5500,6 +5512,13 @@ function formatProposalTargetDetail(proposal) {
   if (p.base_url) parts.push(p.base_url);
   if (p.api) parts.push(`api: ${p.api}`);
   if (p.target_version) parts.push(`target: ${p.target_version}`);
+  if (p.config_key && p.config_value) {
+    parts.push(
+      p.previous_value
+        ? `${p.config_key}: ${p.previous_value} → ${p.config_value}`
+        : `${p.config_key} = ${p.config_value}`
+    );
+  }
   return parts.join(" · ");
 }
 

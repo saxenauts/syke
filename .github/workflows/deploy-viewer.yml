@@ -29,6 +29,7 @@ jobs:
         run: |
           node --check viewer/app.js
           node --check viewer/peer_client.js
+          node --check viewer/sw.js
       - name: Configure custom domain (CNAME)
         env:
           REPO_FULL_NAME: ${{ github.repository }}

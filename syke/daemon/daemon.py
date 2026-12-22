@@ -106,9 +106,10 @@ def _resolve_machine_name(*, home: Path | None = None) -> str:
 
 
 class SykeDaemon:
-    def __init__(self, user_id: str, interval: int = DAEMON_INTERVAL):
+    def __init__(self, user_id: str, interval: int | None = None):
         self.user_id = user_id
-        self.interval = interval
+        self._explicit_interval = interval is not None
+        self.interval = int(interval) if interval is not None else DAEMON_INTERVAL
         self._stop_event = threading.Event()
         self._db = None
         self._pi_runtime = None
@@ -233,10 +234,18 @@ class SykeDaemon:
                     cycle_error = str(exc)
                     logger.error("cycle failed: %s", exc, extra={"tag": "ERROR"})
                 # The interval runs start to start, so a long wake doesn't push the next one back.
+                from syke import config as syke_config
+
+                effective_interval = (
+                    self.interval
+                    if self._explicit_interval
+                    else int(getattr(syke_config, "DAEMON_INTERVAL", self.interval))
+                )
+                self.interval = effective_interval
                 wait_seconds = (
-                    _cycle_failure_wait_seconds(cycle_error, self.interval)
+                    _cycle_failure_wait_seconds(cycle_error, effective_interval)
                     if cycle_failed
-                    else max(0.0, self.interval - (time.monotonic() - started))
+                    else max(0.0, effective_interval - (time.monotonic() - started))
                 )
                 if self._stop_event.wait(wait_seconds):
                     break
@@ -290,6 +299,42 @@ class SykeDaemon:
                 )
             except Exception as exc:
                 logger.debug("Post-synthesis peer note skipped: %s", exc, extra={"tag": "NET"})
+            try:
+                from syke.config import user_control_dir, user_workspace_dir
+                from syke.runtime.wake_outbox import dispatch_wake_outbox
+
+                outbox_report = dispatch_wake_outbox(
+                    workspace_root=user_workspace_dir(self.user_id),
+                    control_dir=user_control_dir(self.user_id),
+                    machine_name=_resolve_machine_name(),
+                    thread_manager=self._ensure_thread_manager(),
+                    worker_manager=self._ensure_worker_manager(),
+                    page_save_fn=self._handle_ipc_page_save,
+                    push_thread_fn=self._push_thread_sync_to_remotes,
+                )
+                if outbox_report.get("dispatched"):
+                    logger.info(
+                        "wake outbox dispatched %d action(s)",
+                        int(outbox_report["dispatched"]),
+                        extra={"tag": "SYNTH"},
+                    )
+            except Exception as exc:
+                logger.debug("Post-synthesis wake outbox skipped: %s", exc, extra={"tag": "SYNTH"})
+        else:
+            try:
+                from syke.config import user_workspace_dir
+                from syke.runtime.wake_outbox import clear_uncommitted_wake_outbox
+
+                cleared = clear_uncommitted_wake_outbox(user_workspace_dir(self.user_id))
+                if cleared:
+                    logger.info(
+                        "cleared %d uncommitted wake outbox file(s) after %s cycle",
+                        cleared,
+                        synthesis_result.get("status", "failed"),
+                        extra={"tag": "SYNTH"},
+                    )
+            except Exception:
+                pass
 
     def _health_check(self) -> dict[str, object]:
         from syke.daemon.metrics import run_health_check
@@ -807,6 +852,8 @@ class SykeDaemon:
             or req_space_local
             or (matched_space is not None and matched_space.local_only)
         )
+        if bool(request.get("_token_remote_readonly", False)) and is_local_only:
+            raise PermissionError("Remote session cannot save pages from a local_only Space")
         effective_space_id = (
             bundled.space_id
             or (matched_space.id if matched_space is not None else None)
@@ -1056,6 +1103,8 @@ class SykeDaemon:
         is_local_only = bool(request.get("local_only", False)) or spaces_reg.is_local_only_space(
             space_id
         )
+        if bool(request.get("_token_remote_readonly", False)) and is_local_only:
+            raise PermissionError("Remote session cannot admit records into a local_only Space")
         if share and is_local_only:
             raise PermissionError(
                 f"Refusing to share record from local_only space {space_id or '(local_only)'!r}"

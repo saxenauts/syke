@@ -38,6 +38,9 @@ AMBIENT_SANDBOX_SCOPES: frozenset[str] = frozenset(
     {SCOPE_PEER_READ, SCOPE_PAGE_MANAGE, SCOPE_RECORD_ADMIT}
 )
 REMOTE_READONLY_SCOPES: frozenset[str] = frozenset({SCOPE_PEER_READ})
+OWN_DEVICE_REMOTE_SCOPES: frozenset[str] = frozenset(
+    {SCOPE_PEER_READ, SCOPE_RECORD_ADMIT, SCOPE_PAGE_MANAGE}
+)
 
 SCOPE_ALLOWED_REQUEST_TYPES: dict[str, frozenset[str]] = {
     SCOPE_PEER_READ: frozenset(
@@ -1399,8 +1402,13 @@ class DaemonIpcServer:
                             )
                         if outer.page_save_handler is None:
                             raise DaemonIpcProtocolError("Daemon IPC page_save is not available")
-                        safe_req = {k: v for k, v in request.items() if k != "_restricted"}
+                        safe_req = {k: v for k, v in request.items() if not str(k).startswith("_")}
                         safe_req["_restricted"] = not outer.allow_privileged
+                        if not outer.allow_privileged and token_entry is not None:
+                            safe_req["_token_remote_readonly"] = bool(
+                                token_entry.remote_readonly
+                                or token_entry.scopes == REMOTE_READONLY_SCOPES
+                            )
                         data = outer.page_save_handler(safe_req)
                         if isinstance(data, dict):
                             # Defense in depth: never return raw unlock keys over IPC.
@@ -1454,8 +1462,13 @@ class DaemonIpcServer:
                             )
                         if outer.record_admit_handler is None:
                             raise DaemonIpcProtocolError("Daemon IPC record_admit is not available")
-                        safe_req = {k: v for k, v in request.items() if k != "_restricted"}
+                        safe_req = {k: v for k, v in request.items() if not str(k).startswith("_")}
                         safe_req["_restricted"] = not outer.allow_privileged
+                        if not outer.allow_privileged and token_entry is not None:
+                            safe_req["_token_remote_readonly"] = bool(
+                                token_entry.remote_readonly
+                                or token_entry.scopes == REMOTE_READONLY_SCOPES
+                            )
                         self._send(
                             {
                                 "type": "record_admit",

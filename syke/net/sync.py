@@ -711,6 +711,7 @@ def _call_local_sidekick_ask_compat(
     interactive_thread: bool = False,
     use_pool: bool = False,
     space_id: str | None = None,
+    allow_remember: bool = False,
 ) -> dict[str, Any]:
     """Call `_run_local_sidekick_ask`, passing optional new kwargs only if accepted.
 
@@ -735,6 +736,7 @@ def _call_local_sidekick_ask_compat(
         "interactive_thread": interactive_thread,
         "use_pool": use_pool,
         "space_id": space_id,
+        "allow_remember": allow_remember,
     }
     try:
         sig = inspect.signature(_run_local_sidekick_ask)
@@ -2883,8 +2885,30 @@ def execute_remote_ask_job(
         tm.get_thread_lock(context_id) if (tm is not None and context_id) else nullcontext()
     )
     assistant_msg_id = ""
+    assistant_finalized = False
     active_turn_started = False
     progress_cb: Callable[[Any], None] | None = None
+
+    revoked_map = state.get("revoked") if isinstance(state.get("revoked"), dict) else {}
+    devices_map = state.get("devices") if isinstance(state.get("devices"), dict) else {}
+    sender_dev_info = (
+        devices_map.get(sender_lc)
+        or devices_map.get(validated.sender_pubkey)
+        or {}
+    )
+    sender_peer_kind = (
+        str(sender_dev_info.get("peer_kind") or "own_device").strip().lower()
+        if isinstance(sender_dev_info, dict)
+        else "own_device"
+    )
+    is_direct_own_device = (
+        validated.hop_count <= 1
+        and sender_lc not in {str(k).lower() for k in revoked_map}
+        and (
+            (bool(owner_pk) and sender_lc == owner_pk)
+            or (bool(sender_dev_info) and sender_peer_kind == "own_device")
+        )
+    )
 
     try:
         with thread_lock:
@@ -3068,6 +3092,7 @@ def execute_remote_ask_job(
                     interactive_thread=bool(tm is not None and context_id),
                     use_pool=bool(tm is not None and context_id),
                     space_id=thread_space_id,
+                    allow_remember=is_direct_own_device,
                 )
             except Exception as exc:
                 log.exception("Remote ask job %s crashed unexpectedly", task_id)
@@ -3108,6 +3133,7 @@ def execute_remote_ask_job(
                             status_message="Stopped",
                             worker_meta=result_meta,
                         )
+                        assistant_finalized = True
                         if getattr(tm, "event_bus", None) is not None:
                             tm.event_bus.publish(
                                 "turn_done",
@@ -3131,6 +3157,7 @@ def execute_remote_ask_job(
                             status_message="Done",
                             worker_meta=result_meta,
                         )
+                        assistant_finalized = True
                         if getattr(tm, "event_bus", None) is not None:
                             tm.event_bus.publish(
                                 "turn_done",
@@ -3147,13 +3174,20 @@ def execute_remote_ask_job(
                             )
                     else:
                         err_text = str(ans_payload.get("error") or "Remote ask failed")
+                        partial_text = str(ans_payload.get("answer") or "").strip()
+                        shown_text = (
+                            f"{partial_text}\n\n[Incomplete — {err_text}]"
+                            if partial_text and partial_text != err_text
+                            else err_text
+                        )
                         tm.update_message(
                             assistant_msg_id,
-                            text=err_text,
+                            text=shown_text,
                             status="error",
                             status_message=err_text[:200],
                             worker_meta=result_meta,
                         )
+                        assistant_finalized = True
                         if getattr(tm, "event_bus", None) is not None:
                             tm.event_bus.publish(
                                 "turn_done",
@@ -3164,8 +3198,8 @@ def execute_remote_ask_job(
                                     "machine": machine_name,
                                     "status": "error",
                                     "ok": False,
-                                    "text": "",
-                                    "answer": "",
+                                    "text": partial_text,
+                                    "answer": partial_text,
                                     "error": err_text,
                                 },
                             )
@@ -3218,6 +3252,44 @@ def execute_remote_ask_job(
         close_cb = getattr(progress_cb, "close", None)
         if callable(close_cb):
             close_cb()
+        if tm is not None and context_id and assistant_msg_id and not assistant_finalized:
+            try:
+                is_cancel = active_job.cancel_event.is_set()
+                fallback_status = "canceled" if is_cancel else "error"
+                fallback_text = (
+                    "Stopped." if is_cancel else "Remote ask ended before completing."
+                )
+                tm.update_message(
+                    assistant_msg_id,
+                    text=fallback_text,
+                    status=fallback_status,
+                    status_message=fallback_text,
+                )
+                if getattr(tm, "event_bus", None) is not None:
+                    tm.event_bus.publish(
+                        "turn_done",
+                        {
+                            "thread_id": context_id,
+                            "msg_id": assistant_msg_id,
+                            "job_id": task_id,
+                            "machine": machine_name,
+                            "status": fallback_status,
+                            "canceled": is_cancel,
+                            "ok": False,
+                            "text": fallback_text if is_cancel else "",
+                            "answer": fallback_text if is_cancel else "",
+                            "error": "" if is_cancel else fallback_text,
+                        },
+                    )
+                push_thread_sync_to_remotes(
+                    context_id,
+                    home=home,
+                    thread_manager=tm,
+                    on_outbox_ready=on_outbox_ready,
+                    include_threads_list=False,
+                )
+            except Exception:
+                pass
         if tm is not None and context_id and active_turn_started:
             try:
                 tm.end_active_turn(context_id, msg_id=assistant_msg_id or None)
@@ -3315,6 +3387,7 @@ def _run_local_sidekick_ask(
     interactive_thread: bool = False,
     use_pool: bool = False,
     space_id: str | None = None,
+    allow_remember: bool = False,
 ) -> dict[str, Any]:
     """Execute a full-quality local `syke ask` inside a read-only, zero-internet sandbox."""
     try:
@@ -3324,6 +3397,8 @@ def _run_local_sidekick_ask(
 
         uid = user_id or DEFAULT_USER
         details: dict[str, Any] = {"hop_count": hop_count, "remote_readonly": True}
+        if allow_remember:
+            details["allow_remember"] = True
         if sender_name:
             details["sender_name"] = sender_name
         if context_id:
@@ -3333,6 +3408,7 @@ def _run_local_sidekick_ask(
             details["space_id"] = space_id
         pi_kwargs: dict[str, Any] = {
             "remote_readonly": True,
+            "allow_remember": allow_remember,
             "hop_count": hop_count,
             "visited_pubkeys": list(visited_pubkeys),
             "on_event": on_event,
@@ -3372,7 +3448,14 @@ def _run_local_sidekick_ask(
         if meta.get("canceled"):
             return {"ok": False, "canceled": True, "error": "Canceled", "metadata": meta}
         if meta.get("error"):
-            return {"ok": False, "error": str(meta["error"]), "metadata": meta}
+            err_payload: dict[str, Any] = {
+                "ok": False,
+                "error": str(meta["error"]),
+                "metadata": meta,
+            }
+            if meta.get("truncated") and isinstance(answer, str) and answer.strip():
+                err_payload["answer"] = answer.strip()
+            return err_payload
         return {"ok": True, "answer": answer, "metadata": meta}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}

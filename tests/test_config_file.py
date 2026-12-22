@@ -17,7 +17,7 @@ def test_missing_config_uses_current_defaults(tmp_path: Path) -> None:
     assert cfg.synthesis.first_run_timeout == 1500
     assert cfg.daemon.interval == 900
     assert cfg.ask.timeout == 600
-    assert cfg.ask.interactive_timeout == 120
+    assert cfg.ask.interactive_timeout == 300
     assert cfg.ask.max_parallel == 8
     assert "~/.agents/skills" in cfg.paths.distribution.skills_dirs
     assert "~/.pi/agent/skills" in cfg.paths.distribution.skills_dirs
@@ -135,7 +135,7 @@ def test_generated_config_round_trips_arbitrary_user_text() -> None:
     assert parsed["user"] == user
     assert parsed["daemon"]["interval"] == 900
     assert parsed["ask"]["timeout"] == 600
-    assert parsed["ask"]["interactive_timeout"] == 120
+    assert parsed["ask"]["interactive_timeout"] == 300
     assert parsed["paths"]["distribution"]["skills_dirs"]
     assert "threshold" not in content
     assert "data_dir" not in content

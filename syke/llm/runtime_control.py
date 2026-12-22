@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -65,8 +66,70 @@ from syke.runtime.pool import get_runtime_pools
 logger = logging.getLogger(__name__)
 
 VALID_PROPOSAL_ACTIONS = frozenset(
-    {"switch_model", "configure_provider", "start_oauth", "upgrade_pi"}
+    {"switch_model", "configure_provider", "start_oauth", "upgrade_pi", "update_config"}
 )
+
+CONFIG_UPDATE_SPECS: dict[str, dict[str, Any]] = {
+    "ask.interactive_timeout": {
+        "section": "ask",
+        "key": "interactive_timeout",
+        "type": "int",
+        "min": 30,
+        "max": 1800,
+        "attr": "INTERACTIVE_ASK_TIMEOUT",
+        "unit": "s",
+    },
+    "ask.timeout": {
+        "section": "ask",
+        "key": "timeout",
+        "type": "int",
+        "min": 60,
+        "max": 3600,
+        "attr": "ASK_TIMEOUT",
+        "unit": "s",
+    },
+    "ask.thinking_level": {
+        "section": "ask",
+        "key": "thinking_level",
+        "type": "thinking",
+        "attr": "ASK_THINKING_LEVEL",
+        "unit": "",
+    },
+    "ask.max_parallel": {
+        "section": "ask",
+        "key": "max_parallel",
+        "type": "int",
+        "min": 0,
+        "max": 32,
+        "attr": "ASK_MAX_PARALLEL",
+        "unit": "",
+    },
+    "synthesis.thinking_level": {
+        "section": "synthesis",
+        "key": "thinking_level",
+        "type": "thinking",
+        "attr": "SYNC_THINKING_LEVEL",
+        "unit": "",
+    },
+    "synthesis.timeout": {
+        "section": "synthesis",
+        "key": "timeout",
+        "type": "int",
+        "min": 60,
+        "max": 3600,
+        "attr": "SYNC_TIMEOUT",
+        "unit": "s",
+    },
+    "daemon.interval": {
+        "section": "daemon",
+        "key": "interval",
+        "type": "int",
+        "min": 60,
+        "max": 86400,
+        "attr": "DAEMON_INTERVAL",
+        "unit": "s",
+    },
+}
 
 PROPOSAL_TTL_S = 900.0
 
@@ -1064,7 +1127,10 @@ def inspect_runtime_state(
             "valid_thinking_levels": list(THINKING_LEVELS),
             "ask_timeout_s": syke_config.ASK_TIMEOUT,
             "interactive_ask_timeout_s": syke_config.INTERACTIVE_ASK_TIMEOUT,
+            "ask_max_parallel": syke_config.ASK_MAX_PARALLEL,
             "synthesis_timeout_s": syke_config.SYNC_TIMEOUT,
+            "daemon_interval_s": syke_config.DAEMON_INTERVAL,
+            "editable_config_keys": sorted(CONFIG_UPDATE_SPECS),
         },
         "pi_version": installed_pi,
         "pi": {
@@ -1197,6 +1263,30 @@ def validate_and_normalize_proposal(
 
         return title, clean, False
 
+    if clean_action == "update_config":
+        raw_key = params.get("config_key")
+        if not isinstance(raw_key, str) or raw_key.strip() not in CONFIG_UPDATE_SPECS:
+            valid = ", ".join(sorted(CONFIG_UPDATE_SPECS))
+            raise ValueError(f"Unsupported config_key {raw_key!r}; expected one of: {valid}")
+        cfg_key = raw_key.strip()
+        spec = CONFIG_UPDATE_SPECS[cfg_key]
+        raw_val = params.get("config_value")
+        parsed_val = _validate_config_update_value(cfg_key, raw_val)
+        prev_val = getattr(syke_config, spec["attr"], None)
+        unit = spec["unit"]
+        val_display = f"{parsed_val}{unit}" if unit else str(parsed_val)
+        prev_display = f"{prev_val}{unit}" if (prev_val is not None and unit) else (
+            str(prev_val) if prev_val is not None else ""
+        )
+        clean = {
+            "config_key": cfg_key,
+            "config_value": str(parsed_val),
+        }
+        if prev_display:
+            clean["previous_value"] = prev_display
+        title = f"Update {cfg_key} to {val_display}"
+        return title, clean, False
+
     # upgrade_pi
     raw_target = params.get("target_version")
     if raw_target is None or not str(raw_target).strip():
@@ -1229,26 +1319,57 @@ def validate_and_normalize_proposal(
 # ---------------------------------------------------------------------------
 
 
-def _update_ask_thinking_level(
-    thinking_level: str,
+def _validate_config_update_value(config_key: str, raw_value: Any) -> int | str:
+    spec = CONFIG_UPDATE_SPECS.get(config_key)
+    if spec is None:
+        valid = ", ".join(sorted(CONFIG_UPDATE_SPECS))
+        raise ValueError(f"Unsupported config key {config_key!r}; expected one of: {valid}")
+    kind = spec["type"]
+    if kind == "thinking":
+        return _validate_thinking_level(raw_value)
+    if isinstance(raw_value, bool):
+        raise ValueError(f"Invalid integer for {config_key}: {raw_value!r}")
+    if isinstance(raw_value, int):
+        ival = raw_value
+    elif isinstance(raw_value, str) and raw_value.strip().lstrip("+-").isdigit():
+        ival = int(raw_value.strip())
+    else:
+        raise ValueError(f"Invalid integer for {config_key}: {raw_value!r}")
+    lo, hi = int(spec["min"]), int(spec["max"])
+    if ival < lo or ival > hi:
+        raise ValueError(f"{config_key} must be between {lo} and {hi} (got {ival})")
+    return ival
+
+
+def update_config_value(
+    config_key: str,
+    raw_value: Any,
     *,
     config_path: Path | None = None,
-) -> Path:
-    level = _validate_thinking_level(thinking_level)
+) -> tuple[Path, int | str]:
+    """Atomically update an allowlisted key in ~/.syke/config.toml and live syke.config."""
+    clean_key = str(config_key or "").strip()
+    parsed_val = _validate_config_update_value(clean_key, raw_value)
+    spec = CONFIG_UPDATE_SPECS[clean_key]
+    section = str(spec["section"])
+    toml_key = str(spec["key"])
+    rendered_val = f'"{parsed_val}"' if isinstance(parsed_val, str) else str(parsed_val)
     target = config_path or config_file.CONFIG_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
 
     if not target.exists():
-        new_text = f'[ask]\nthinking_level = "{level}"\n'
+        new_text = f"[{section}]\n{toml_key} = {rendered_val}\n"
     else:
         existing = target.read_text(encoding="utf-8")
         lines = existing.splitlines(keepends=True)
         section_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
         any_table_re = re.compile(r"^\s*\[")
-        key_re = re.compile(r'^(\s*thinking_level\s*=\s*)("[^"]*"|\'[^\']*\'|[^#\r\n]+)(.*)$')
+        key_re = re.compile(
+            rf'^(\s*{re.escape(toml_key)}\s*=\s*)("[^"]*"|\'[^\']*\'|[^#\r\n]+)(.*)$'
+        )
 
-        in_ask = False
-        saw_ask = False
+        in_section = False
+        saw_section = False
         updated_key = False
         insert_idx: int | None = None
         out_lines: list[str] = []
@@ -1256,54 +1377,54 @@ def _update_ask_thinking_level(
         for idx, line in enumerate(lines):
             sec_match = section_re.match(line)
             if sec_match:
-                if in_ask and not updated_key:
+                if in_section and not updated_key:
                     insert_idx = len(out_lines)
-                in_ask = sec_match.group(1).strip() == "ask"
-                if in_ask:
-                    saw_ask = True
+                in_section = sec_match.group(1).strip() == section
+                if in_section:
+                    saw_section = True
                 out_lines.append(line)
                 continue
 
             if any_table_re.match(line):
-                if in_ask and not updated_key:
+                if in_section and not updated_key:
                     insert_idx = len(out_lines)
-                in_ask = False
+                in_section = False
                 out_lines.append(line)
                 continue
 
-            if in_ask and not updated_key:
+            if in_section and not updated_key:
                 key_match = key_re.match(line)
                 if key_match:
                     eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
                     trailing = key_match.group(3).rstrip("\r\n")
-                    out_lines.append(f'{key_match.group(1)}"{level}"{trailing}{eol}')
+                    out_lines.append(f"{key_match.group(1)}{rendered_val}{trailing}{eol}")
                     updated_key = True
                     continue
 
             out_lines.append(line)
-            if in_ask and idx == len(lines) - 1 and not updated_key:
+            if in_section and idx == len(lines) - 1 and not updated_key:
                 insert_idx = len(out_lines)
 
-        if saw_ask and not updated_key:
-            insertion = f'thinking_level = "{level}"\n'
+        if saw_section and not updated_key:
+            insertion = f"{toml_key} = {rendered_val}\n"
             if insert_idx is not None:
                 if insert_idx > 0 and not out_lines[insert_idx - 1].endswith("\n"):
                     out_lines[insert_idx - 1] += "\n"
                 out_lines.insert(insert_idx, insertion)
             else:
                 out_lines.append(insertion)
-        elif not saw_ask:
+        elif not saw_section:
             if out_lines and not out_lines[-1].endswith("\n"):
                 out_lines[-1] += "\n"
             if out_lines and out_lines[-1].strip():
                 out_lines.append("\n")
-            out_lines.append(f'[ask]\nthinking_level = "{level}"\n')
+            out_lines.append(f"[{section}]\n{toml_key} = {rendered_val}\n")
 
         new_text = "".join(out_lines)
 
     parsed = tomllib.loads(new_text)
-    if parsed.get("ask", {}).get("thinking_level") != level:
-        raise RuntimeError("Failed to verify updated [ask] thinking_level in config.toml")
+    if parsed.get(section, {}).get(toml_key) != parsed_val:
+        raise RuntimeError(f"Failed to verify updated [{section}] {toml_key} in config.toml")
 
     fd, tmp_path = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     try:
@@ -1317,8 +1438,20 @@ def _update_ask_thinking_level(
             pass
         raise
 
-    syke_config.ASK_THINKING_LEVEL = level
-    return target
+    setattr(syke_config, str(spec["attr"]), parsed_val)
+    pi_ask_mod = sys.modules.get("syke.llm.backends.pi_ask")
+    if pi_ask_mod is not None and spec["attr"] in {"ASK_TIMEOUT", "INTERACTIVE_ASK_TIMEOUT"}:
+        setattr(pi_ask_mod, str(spec["attr"]), parsed_val)
+    return target, parsed_val
+
+
+def _update_ask_thinking_level(
+    thinking_level: str,
+    *,
+    config_path: Path | None = None,
+) -> Path:
+    path, _val = update_config_value("ask.thinking_level", thinking_level, config_path=config_path)
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -1489,6 +1622,8 @@ class RuntimeProposalExecutor:
             )
         if action == "upgrade_pi":
             return self._execute_upgrade_pi(clean_params, on_update=on_update)
+        if action == "update_config":
+            return self._execute_update_config(clean_params, on_update=on_update)
         if action == "start_oauth":
             return self._execute_start_oauth(
                 proposal_id,
@@ -1771,6 +1906,46 @@ class RuntimeProposalExecutor:
                 "version": res.get("version"),
                 "rolled_back": bool(res.get("rolled_back")),
             }
+        self._emit_update(on_update, result)
+        return result
+
+    def _execute_update_config(
+        self,
+        params: dict[str, Any],
+        *,
+        on_update: Callable[[dict[str, Any]], None] | None,
+    ) -> dict[str, Any]:
+        cfg_key = str(params["config_key"])
+        cfg_val = params["config_value"]
+        spec = CONFIG_UPDATE_SPECS[cfg_key]
+        unit = str(spec["unit"])
+        self._emit_update(
+            on_update,
+            {"status": "applying", "result_message": f"Updating {cfg_key}…"},
+        )
+        with self._mutation_lock:
+            try:
+                _path, parsed_val = update_config_value(cfg_key, cfg_val)
+                evicted = (
+                    self._evict_idle_pools()
+                    if cfg_key in {"ask.thinking_level", "ask.max_parallel"}
+                    else 0
+                )
+                shown = f"{parsed_val}{unit}" if unit else str(parsed_val)
+                result: dict[str, Any] = {
+                    "status": "applied",
+                    "result_message": f"Updated {cfg_key} = {shown} (live ✓)",
+                    "config_key": cfg_key,
+                    "config_value": str(parsed_val),
+                    "evicted_slots": evicted,
+                }
+            except Exception as exc:
+                result = {
+                    "status": "failed",
+                    "result_message": f"Config update failed: {_sanitize_error(str(exc))}",
+                    "config_key": cfg_key,
+                    "rolled_back": False,
+                }
         self._emit_update(on_update, result)
         return result
 

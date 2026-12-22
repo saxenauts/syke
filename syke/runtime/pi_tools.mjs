@@ -230,12 +230,13 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
   const denyNet = env.SYKE_SANDBOX_DENY_NET === "1";
 
   // 1. Native `syke_remember` — works on macOS, Linux, AND Windows restricted_js (no bash needed!).
-  if (readOnly && !denyNet) {
+  // Enabled for local foreground chats AND direct own-device remote chats (server-side IPC enforces SCOPE_RECORD_ADMIT).
+  if (readOnly) {
     pi.registerTool({
       name: "syke_remember",
       label: "Remember",
       description:
-        "Save a concise durable fact, preference, decision, or milestone immediately into Syke's write-ahead records so future turns and background consolidation keep it. Always stays local to the current Space.",
+        "Save a concise durable fact, preference, todo, decision, or milestone immediately into Syke's write-ahead records so future turns and background consolidation keep it. Always stays local to the current Space.",
       parameters: {
         type: "object",
         properties: {
@@ -252,6 +253,21 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
       },
       execute: async (_toolCallId, params) => {
         const ctx = getTurnContext();
+        const envAllows = env.SYKE_ALLOW_REMEMBER === "1";
+        const ctxAllows = ctx?.allowRemember;
+        const permitted = denyNet ? (ctxAllows === true || envAllows) : ctxAllows !== false;
+        if (!permitted) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "syke_remember is unavailable in this read-only session.",
+              },
+            ],
+            details: { ok: false, error: "remember_not_permitted" },
+            isError: true,
+          };
+        }
         const data = await callDaemonRoIpc(
           {
             type: "record_admit",
@@ -302,7 +318,8 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
         },
         wait: {
           type: "boolean",
-          description: "Wait synchronously for completion (defaults to false in interactive chat, true in one-shot CLI).",
+          description:
+            "Wait synchronously for completion (defaults to false in interactive chat — keep false in live chat so you reply immediately and the worker pushes its result back into the thread when done; defaults to true in one-shot CLI).",
         },
       },
       required: ["task"],
@@ -353,7 +370,7 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
                 .filter(Boolean)
             : [],
         },
-        { env, getTurnContext, timeoutMs: wait ? 185_000 : 15_000 },
+        { env, getTurnContext, timeoutMs: wait ? 310_000 : 15_000 },
       );
       const text =
         data?.status === "completed" && data?.summary
@@ -372,12 +389,13 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
     propose_configure_provider: "configure_provider",
     propose_oauth_login: "start_oauth",
     propose_upgrade_pi: "upgrade_pi",
+    propose_update_config: "update_config",
   };
   pi.registerTool({
     name: "syke_runtime",
     label: "Runtime Control",
     description:
-      "Inspect the active provider, model, thinking level, live provider /models catalog + Pi catalog, and Pi runtime version (read-only, zero secrets), or create a human-approved card in chat to switch models, add a custom provider/cluster, start OAuth login, or upgrade Pi. Proposals never take effect until the user approves them in the card; never ask the user to paste API keys in chat (set needs_api_key: true instead).",
+      "Inspect the active provider, model, thinking level, config timeouts/intervals, live provider /models catalog + Pi catalog, and Pi runtime version (read-only, zero secrets), or create a human-approved card in chat to switch models, update Syke config (ask.interactive_timeout, ask.timeout, ask.thinking_level, ask.max_parallel, synthesis.thinking_level, synthesis.timeout, daemon.interval), add a custom provider/cluster, start OAuth login, or upgrade Pi. Proposals never take effect until the user approves them in the card; never ask the user to paste API keys in chat (set needs_api_key: true instead).",
     parameters: {
       type: "object",
       properties: {
@@ -389,8 +407,27 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
             "propose_configure_provider",
             "propose_oauth_login",
             "propose_upgrade_pi",
+            "propose_update_config",
           ],
           description: "Runtime control action to perform.",
+        },
+        config_key: {
+          type: "string",
+          enum: [
+            "ask.interactive_timeout",
+            "ask.timeout",
+            "ask.thinking_level",
+            "ask.max_parallel",
+            "synthesis.thinking_level",
+            "synthesis.timeout",
+            "daemon.interval",
+          ],
+          description: "Target ~/.syke/config.toml setting key for propose_update_config.",
+        },
+        config_value: {
+          type: "string",
+          description:
+            "New value for propose_update_config as a string (e.g. '300', 'high', '1800').",
         },
         provider: {
           type: "string",
@@ -507,6 +544,8 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
         "thinking_level",
         "target_version",
         "method",
+        "config_key",
+        "config_value",
       ]) {
         if (params?.[key] !== undefined && params?.[key] !== null && String(params[key]).trim()) {
           proposalParams[key] = String(params[key]).trim();

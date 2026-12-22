@@ -5,12 +5,14 @@ import jsQR from "./vendor/jsqr.mjs";
 import {
   BrowserRelaySocket,
   applyMonotonicStreamUpdate,
+  base64UrlToUint8Array,
   canonicalMessageType,
   cardKey,
   createEmptyThread,
   decodePairingCode,
   extractInviteCodeFromInput,
   extractPageRefsFromText,
+  fetchRelayVapidPublicKey,
   generateThreadId,
   idbClearAll,
   loadAskThreads,
@@ -25,6 +27,7 @@ import {
   mergeRuntimeProposals,
   mergeSavedPages,
   parsePeerCapabilities,
+  registerRelayPushSubscription,
   requestPersistentStorage,
   saveAskThreads,
   saveCachedCards,
@@ -40,6 +43,7 @@ import {
   sendThreadSyncReq,
   startBrowserPairing,
   threadKeyForPeer,
+  unregisterRelayPushSubscription,
   unwrapGiftWrapEvent,
   verifyEnvelopeCert,
   verifyOwnerRevocationCert,
@@ -126,6 +130,7 @@ const closePagesBtn = document.getElementById("closePagesBtn");
 const pagesFilterInput = document.getElementById("pagesFilterInput");
 const pagesList = document.getElementById("pagesList");
 const pairedFootMeta = document.getElementById("pairedFootMeta");
+const pushNotifyBtn = document.getElementById("pushNotifyBtn");
 const unpairBtn = document.getElementById("unpairBtn");
 
 const askDrawer = document.getElementById("askDrawer");
@@ -2152,6 +2157,8 @@ function proposalActionBadgeLabel(action) {
       return "OAuth Sign-In";
     case "upgrade_pi":
       return "Pi Upgrade";
+    case "update_config":
+      return "Config Update";
     default:
       return "Runtime Action";
   }
@@ -2190,6 +2197,13 @@ function formatProposalMetaLine(proposal) {
   if (p.base_url) parts.push(p.base_url);
   if (p.api) parts.push(`api: ${p.api}`);
   if (p.target_version) parts.push(`target: ${p.target_version}`);
+  if (p.config_key && p.config_value) {
+    parts.push(
+      p.previous_value
+        ? `${p.config_key}: ${p.previous_value} → ${p.config_value}`
+        : `${p.config_key} = ${p.config_value}`
+    );
+  }
   return parts.join(" · ");
 }
 
@@ -3688,6 +3702,7 @@ function handleSelfRevokedIfNeeded(device, mySession) {
 async function activatePairedViewer(device, { requestedPageId = null, mySession = sessionGen } = {}) {
   pairedDevice = device;
   setAppMode("paired");
+  initPairedPushNotifications(device).catch(() => {});
   await requestPersistentStorage();
   if (mySession !== sessionGen) return;
 
@@ -4410,8 +4425,127 @@ syncPagesBtn.addEventListener("click", async () => {
   }, 900);
 });
 
+let pushRegistration = null;
+let pushSubscribed = false;
+
+function pushSupportedInBrowser() {
+  return (
+    typeof navigator !== "undefined" &&
+    "serviceWorker" in navigator &&
+    typeof window !== "undefined" &&
+    "PushManager" in window &&
+    "Notification" in window
+  );
+}
+
+function updatePushNotifyButton(label, { disabled = false, hidden = false } = {}) {
+  if (!pushNotifyBtn) return;
+  pushNotifyBtn.hidden = Boolean(hidden);
+  pushNotifyBtn.disabled = Boolean(disabled);
+  pushNotifyBtn.textContent = label;
+}
+
+async function initPairedPushNotifications(paired) {
+  if (!pushNotifyBtn || !paired || !paired.relayHttp || !paired.skHex) return;
+  if (!pushSupportedInBrowser()) {
+    const isIOS =
+      /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const isStandalone =
+      window.matchMedia("(display-mode: standalone)").matches || Boolean(navigator.standalone);
+    if (isIOS && !isStandalone) {
+      updatePushNotifyButton("Alerts (Add to Home Screen)", { disabled: true, hidden: false });
+    } else {
+      updatePushNotifyButton("Alerts: Off", { hidden: true });
+    }
+    return;
+  }
+  try {
+    pushRegistration = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
+    navigator.serviceWorker.addEventListener("message", (evt) => {
+      const msgType = evt && evt.data && evt.data.type;
+      if (msgType === "syke_push_wakeup" || msgType === "syke_push_open") {
+        if (appMode === "paired" && reconnectPairedFn) {
+          Promise.resolve(reconnectPairedFn({ forceReconnect: false }))
+            .then(() => requestThreadSyncForActiveTarget({ force: true }))
+            .catch(() => {});
+        }
+      }
+    });
+    const existingSub = await pushRegistration.pushManager.getSubscription();
+    pushSubscribed = Boolean(existingSub);
+    updatePushNotifyButton(pushSubscribed ? "Alerts: On" : "Alerts: Off", {
+      disabled: false,
+      hidden: false,
+    });
+    if (existingSub) {
+      registerRelayPushSubscription(paired.relayHttp, paired.skHex, existingSub).catch(() => {});
+    }
+  } catch {
+    updatePushNotifyButton("Alerts: Off", { hidden: true });
+  }
+}
+
+if (pushNotifyBtn) {
+  pushNotifyBtn.addEventListener("click", async () => {
+    if (appMode !== "paired" || !pairedDevice || !pairedDevice.relayHttp || !pairedDevice.skHex) {
+      return;
+    }
+    if (!pushSupportedInBrowser()) return;
+    updatePushNotifyButton("Updating…", { disabled: true, hidden: false });
+    try {
+      const reg =
+        pushRegistration || (await navigator.serviceWorker.register("./sw.js", { scope: "./" }));
+      pushRegistration = reg;
+      const existingSub = await reg.pushManager.getSubscription();
+      if (existingSub && pushSubscribed) {
+        const ep = existingSub.endpoint || "";
+        await unregisterRelayPushSubscription(pairedDevice.relayHttp, pairedDevice.skHex, ep).catch(
+          () => {}
+        );
+        await existingSub.unsubscribe().catch(() => {});
+        pushSubscribed = false;
+        updatePushNotifyButton("Alerts: Off", { disabled: false, hidden: false });
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        pushSubscribed = false;
+        updatePushNotifyButton("Alerts: Blocked", { disabled: false, hidden: false });
+        return;
+      }
+      const vapidPub = await fetchRelayVapidPublicKey(pairedDevice.relayHttp);
+      const sub =
+        existingSub ||
+        (await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: base64UrlToUint8Array(vapidPub),
+        }));
+      await registerRelayPushSubscription(pairedDevice.relayHttp, pairedDevice.skHex, sub);
+      pushSubscribed = true;
+      updatePushNotifyButton("Alerts: On", { disabled: false, hidden: false });
+    } catch (err) {
+      pushSubscribed = false;
+      updatePushNotifyButton("Alerts: Retry", { disabled: false, hidden: false });
+      pushNotifyBtn.title = (err && err.message) || "Failed to update push alerts";
+    }
+  });
+}
+
 unpairBtn.addEventListener("click", async () => {
   if (!window.confirm("Disconnect this device and remove its Syke keys from this browser?")) return;
+  if (pairedDevice && pairedDevice.relayHttp && pairedDevice.skHex) {
+    try {
+      const reg = pushRegistration || (pushSupportedInBrowser() ? await navigator.serviceWorker.getRegistration("./") : null);
+      const sub = reg ? await reg.pushManager.getSubscription() : null;
+      await unregisterRelayPushSubscription(
+        pairedDevice.relayHttp,
+        pairedDevice.skHex,
+        sub ? sub.endpoint : ""
+      );
+      if (sub) await sub.unsubscribe().catch(() => {});
+    } catch {}
+  }
   if (activeSocket) activeSocket.close();
   await idbClearAll();
   window.location.hash = "";

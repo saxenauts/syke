@@ -489,6 +489,7 @@ def build_static_contract(
     selected_sources: tuple[str, ...] | None = None,
     remote_readonly: bool = False,
     workspace_ro: bool = False,
+    allow_remember: bool = False,
 ) -> str:
     """Render the cache-stable static self-observation contract (zero volatile telemetry).
 
@@ -536,15 +537,29 @@ def build_static_contract(
     no_access = _no_access_paths()
     if remote_readonly:
         no_access_text = ", ".join(dict.fromkeys([*no_access, "~/.syke/network"]))
+        if allow_remember:
+            ro_path_line = (
+                f"- Read-only mode: this is a remote chat session from your own paired device. "
+                f"Your workspace ({workspace}), syke.db, and local files are read-only — do not "
+                "attempt to write workspace files or modify syke.db directly; use `syke_remember` "
+                "to persist todos, facts, or decisions into the write-ahead record log "
+                "(consolidation folds them into syke.db), or `syke page save` to pin an HTML "
+                f"page to your own devices. Only scratch $TMPDIR ({runtime_root / 'tmp'}) is "
+                "writable for transient command plumbing."
+            )
+        else:
+            ro_path_line = (
+                f"- Read-only mode: this is a remote chat session. Your workspace ({workspace}), "
+                "syke.db, and local files are read-only — do not attempt to write files, save "
+                f"memories, or modify syke.db. Only scratch $TMPDIR ({runtime_root / 'tmp'}) is "
+                "writable for transient command plumbing."
+            )
         lines.extend(
             [
                 "",
                 "## Paths",
                 "",
-                f"- Read-only mode: this is a remote chat session. Your workspace ({workspace}), "
-                "syke.db, and local files are read-only — do not attempt to write files, save "
-                f"memories, or modify syke.db. Only scratch $TMPDIR ({runtime_root / 'tmp'}) is "
-                "writable for transient command plumbing.",
+                ro_path_line,
                 f"- Readable, not writable: {workspace}, {read_text}, installed Syke, and Syke's "
                 f"protected evidence: {protected}.",
                 f"- No access: {no_access_text}.",
@@ -795,6 +810,7 @@ def build_self_view(
     remote_readonly: bool = False,
     workspace_ro: bool = False,
     include_live_telemetry: bool = True,
+    allow_remember: bool = False,
 ) -> str:
     """Render the current self-observation projection without storing it.
 
@@ -812,6 +828,7 @@ def build_self_view(
         selected_sources=selected_sources,
         remote_readonly=remote_readonly,
         workspace_ro=workspace_ro,
+        allow_remember=allow_remember,
     )
     if not include_live_telemetry:
         return static_block

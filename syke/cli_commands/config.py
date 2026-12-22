@@ -177,6 +177,35 @@ def config_show(ctx: click.Context, raw: bool, use_json: bool) -> None:
     )
 
 
+@config.command("set")
+@click.argument("key")
+@click.argument("value")
+@click.option("--json", "use_json", is_flag=True, help="Output updated setting as JSON")
+def config_set(key: str, value: str, use_json: bool) -> None:
+    """Update an internal Syke config.toml setting (e.g. ask.interactive_timeout 300)."""
+    from syke.llm.runtime_control import CONFIG_UPDATE_SPECS, update_config_value
+
+    try:
+        path, parsed_val = update_config_value(key, value)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if use_json:
+        click.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "key": key.strip(),
+                    "value": parsed_val,
+                    "config_path": str(path),
+                    "editable_keys": sorted(CONFIG_UPDATE_SPECS),
+                },
+                indent=2,
+            )
+        )
+        return
+    console.print(f"[green]✓[/green] Set [bold]{key.strip()}[/bold] = {parsed_val} in {path}")
+
+
 @config.command("set-network")
 @click.option("--relay", default=None, help="Set primary relay URL (e.g. https://relay.mysyke.com)")
 @click.option("--viewer", default=None, help="Set static viewer URL (e.g. https://view.mysyke.com)")

@@ -85,11 +85,15 @@ def _build_self_view_block(
     remote_readonly: bool = False,
     workspace_ro: bool = False,
     include_live_telemetry: bool = False,
+    allow_remember: bool = False,
 ) -> tuple[str, bool]:
     """Build the host-established static self-observation without blocking a cycle."""
     try:
         from syke.runtime.self_view import build_self_view
 
+        extra_kwargs: dict[str, object] = {}
+        if allow_remember:
+            extra_kwargs["allow_remember"] = True
         return (
             build_self_view(
                 db,
@@ -102,6 +106,7 @@ def _build_self_view_block(
                 remote_readonly=remote_readonly,
                 workspace_ro=workspace_ro,
                 include_live_telemetry=include_live_telemetry,
+                **extra_kwargs,
             ),
             True,
         )
@@ -309,6 +314,7 @@ def _build_operation_block(
     time_limit_s: float | None = None,
     remote_readonly: bool = False,
     workspace_ro: bool = False,
+    allow_remember: bool = False,
     hop_count: int = 0,
     sender_name: str | None = None,
     home: Path | None = None,
@@ -334,7 +340,14 @@ def _build_operation_block(
         machine_line = f"\n- Machine: this machine is `{machine_name}`."
         clean_sender = " ".join(str(sender_name or "").split()).strip()[:64]
         device_line = f"\n- Device: {clean_sender}" if clean_sender else ""
-        if remote_readonly:
+        if remote_readonly and allow_remember:
+            write_line = (
+                f"- {limit}Live own-device remote session: workspace files and `syke.db` are "
+                "read-only directly, but you can call `syke_remember` to persist todos, notes, "
+                "or decisions immediately into the write-ahead record log (and `syke page save` "
+                "to pin an HTML page to your own devices)."
+            )
+        elif remote_readonly:
             write_line = (
                 f"- {limit}Live read-only chat from a paired device: workspace and syke.db writes "
                 "are disabled during remote asks (do not attempt to write files or save memories; "
@@ -383,7 +396,15 @@ skills, stay, so keep what you learn there, as a note or as a skill.
 No one is waiting. The host doesn't track what changed in your sources, so an empty list of \
 records doesn't mean nothing changed. Bring your picture up to date with what changed since your \
 last run, and keep what you learned doing it. If you are blocked or run out of time, write down \
-the blocker and where the evidence is so the next run can pick it up.{records_text}{bootstrap}{extra}
+the blocker and where the evidence is so the next run can pick it up.
+When a wake finds something that genuinely warrants following up or pinging the person (for \
+example a finished check on a held todo, a time-sensitive blocker, or an HTML page ready for \
+their phone), you may stage up to 3 post-commit JSON files in `outbox/*.json` inside your \
+workspace (`{{"type": "thread_post", "text": "...", "notify": true}}`, \
+`{{"type": "page_save", "path": "...", "title": "..."}}`, or \
+`{{"type": "spawn_worker", "task": "...", "on_peer": "<optional>"}}`). They run only if this \
+wake commits cleanly, and never touch outside-world hosts or public sharing; keep interruptions \
+rare and learn the person's bar in `OPERATING.md`.{records_text}{bootstrap}{extra}
 """
 
 
@@ -408,6 +429,7 @@ def build_prompt(
     time_limit_s: float | None = None,
     remote_readonly: bool = False,
     workspace_ro: bool = False,
+    allow_remember: bool = False,
     hop_count: int = 0,
     sender_name: str | None = None,
     include_pending_records: bool = True,
@@ -440,6 +462,7 @@ def build_prompt(
             remote_readonly=remote_readonly,
             workspace_ro=effective_workspace_ro,
             include_live_telemetry=False,
+            allow_remember=allow_remember,
         )
         blocks.append(static_block)
     elif include_self_view:
@@ -512,6 +535,7 @@ prompt construction.
             time_limit_s=time_limit_s,
             remote_readonly=remote_readonly,
             workspace_ro=workspace_ro,
+            allow_remember=allow_remember,
             hop_count=hop_count,
             sender_name=sender_name,
             home=home,
@@ -564,6 +588,7 @@ def build_foreground_turn_bundle(
     session_dir: Path | None = None,
     selected_sources: tuple[str, ...] | None = None,
     remote_readonly: bool = False,
+    allow_remember: bool | None = None,
     hop_count: int = 0,
     sender_name: str | None = None,
     space_id: str | None = None,
@@ -589,6 +614,9 @@ def build_foreground_turn_bundle(
         else "You are Syke, the psyche of this machine. You are one continuous agent."
     )
 
+    effective_allow_remember = (
+        (not remote_readonly) if allow_remember is None else bool(allow_remember)
+    )
     static_contract = ""
     if db is not None and user_id:
         try:
@@ -604,6 +632,7 @@ def build_foreground_turn_bundle(
                 selected_sources=selected_sources,
                 remote_readonly=remote_readonly,
                 workspace_ro=True,
+                allow_remember=effective_allow_remember,
             )
         except Exception:
             logger.warning("Unable to build static contract for foreground turn", exc_info=True)
@@ -638,6 +667,13 @@ def build_foreground_turn_bundle(
         substrate_lines.append(
             "- `syke_remember`: saves a note for background consolidation into `syke.db`."
         )
+    elif effective_allow_remember:
+        substrate_lines.append(
+            "- Remote own-device session: workspace files and `syke.db` are read-only directly "
+            "and local-only spaces are excluded, while `syke_remember` saves todos/notes "
+            "immediately into the write-ahead record log and `syke page save` pins HTML pages "
+            "to your paired devices."
+        )
     else:
         substrate_lines.append(
             "- Remote paired-device session: read-only, local-only spaces excluded, "
@@ -646,7 +682,9 @@ def build_foreground_turn_bundle(
     if hop_count < 2:
         substrate_lines.append(
             "- `spawn_worker`: delegates background tasks, untrusted content "
-            '(`untrusted: true`), or live peer queries (`spawn_worker(on_peer="<peer>")`).'
+            '(`untrusted: true`), or live peer queries (`spawn_worker(on_peer="<peer>")`). '
+            "Keep `wait: false` in live chat so you reply immediately and the result streams "
+            "back into this thread when ready."
         )
     else:
         substrate_lines.append(
@@ -663,7 +701,9 @@ def build_foreground_turn_bundle(
         "card in chat to switch models, add a custom provider/cluster, start OAuth login, or "
         "upgrade Pi here. To inspect or change another paired machine, ask the user to switch "
         "their chat target directly to that machine rather than delegating `syke_runtime` through "
-        "`spawn_worker`."
+        "`spawn_worker`. Also supports `propose_update_config` for Syke config settings "
+        "(`ask.interactive_timeout`, `ask.timeout`, `ask.thinking_level`, `synthesis.thinking_level`, "
+        "`daemon.interval`)."
     )
     if peers:
         peer_names = ", ".join(p["name"] for p in peers[:8])

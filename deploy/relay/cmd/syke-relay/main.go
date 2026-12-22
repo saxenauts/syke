@@ -1127,6 +1127,13 @@ func buildServer(cfg Config) (http.Handler, *boltdb.BoltBackend, *BlobStore, *Al
 		blobs.Close()
 		return nil, nil, nil, nil, nil, err
 	}
+	pushHub, err := openPushHub(cfg.DataDir, cfg.RelayDomain, allow)
+	if err != nil {
+		blIdxDB.Close()
+		evDB.Close()
+		blobs.Close()
+		return nil, nil, nil, nil, nil, err
+	}
 
 	startedAt := time.Now()
 	relay := khatru.NewRelay()
@@ -1138,6 +1145,20 @@ func buildServer(cfg Config) (http.Handler, *boltdb.BoltBackend, *BlobStore, *Al
 	relay.Info.Name = "Syke Personal Relay"
 	relay.Info.Description = "Blind NIP-42 E2EE mailbox and Blossom encrypted blob locker"
 	relay.UseEventstore(evDB, 500)
+
+	relay.OnAuth = func(ctx context.Context, pubkey nostr.PubKey) {
+		pushHub.MarkOnline(pubkey.Hex())
+	}
+	relay.OnDisconnect = func(ctx context.Context) {
+		if pk, ok := khatru.GetAuthed(ctx); ok {
+			pushHub.MarkOffline(pk.Hex())
+		}
+	}
+	relay.OnEventSaved = func(ctx context.Context, evt nostr.Event) {
+		if evt.Kind == 1059 {
+			pushHub.NotifyGiftWrap(evt)
+		}
+	}
 
 	relay.OnEvent = func(ctx context.Context, evt nostr.Event) (bool, string) {
 		if len(evt.Content) > cfg.MaxEventContentBytes {
@@ -1294,8 +1315,17 @@ func buildServer(cfg Config) (http.Handler, *boltdb.BoltBackend, *BlobStore, *Al
 			"blob_cap_bytes":  cfg.MaxTotalBlobBytes,
 			"owner_count":     owners,
 			"allowlist_count": total,
+			"push_enabled":    true,
+			"push_sub_count":  pushHub.SubscriptionCount(),
 		})
 	})
+	vapidHandler := makePushVapidKeyHandler(pushHub)
+	subHandler := makePushSubscribeHandler(pushHub, allow)
+	mux.HandleFunc("GET /push/vapid-public-key", vapidHandler)
+	mux.HandleFunc("OPTIONS /push/vapid-public-key", vapidHandler)
+	mux.HandleFunc("PUT /push/subscribe", subHandler)
+	mux.HandleFunc("DELETE /push/subscribe", subHandler)
+	mux.HandleFunc("OPTIONS /push/subscribe", subHandler)
 	servePublic := makePublicServeHandler(cfg.PublicDir)
 	mux.HandleFunc("GET /public/{slug}", servePublic)
 	mux.HandleFunc("GET /public/{slug}/{$}", servePublic)
@@ -1303,6 +1333,7 @@ func buildServer(cfg Config) (http.Handler, *boltdb.BoltBackend, *BlobStore, *Al
 	mux.HandleFunc("DELETE /public/{slug}", makePublicDeleteHandler(cfg.PublicDir, allow))
 
 	cleanup := func() {
+		_ = pushHub.Close()
 		blIdxDB.Close()
 		evDB.Close()
 		_ = blobs.Close()

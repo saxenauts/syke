@@ -76,6 +76,9 @@ const PROPOSAL_PARAM_KEYS = [
   "base_url",
   "api",
   "target_version",
+  "config_key",
+  "config_value",
+  "previous_value",
 ];
 const PROPOSAL_STATUSES = new Set([
   "pending",
@@ -2090,4 +2093,113 @@ export function verifyEnvelopeCert(paired, senderPubkey, envelope, revokedPubkey
   } catch {
     return false;
   }
+}
+
+// --- Native E2EE Web Push Helpers (Zero-Plaintext VAPID via syke-relay) ---
+
+async function sha256HexString(text) {
+  const data = new TextEncoder().encode(String(text || ""));
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function base64UrlToUint8Array(b64url) {
+  const norm = String(b64url || "")
+    .trim()
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+  const raw = atob(norm + pad);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    out[i] = raw.charCodeAt(i);
+  }
+  return out;
+}
+
+export async function buildRelayHttpAuthHeader(skHex, action, bodyText = "") {
+  const skBytes = hexToBytes(skHex);
+  const now = Math.floor(Date.now() / 1000);
+  const tags = [
+    ["t", String(action || "").trim()],
+    ["expiration", String(now + 120)],
+  ];
+  if (bodyText) {
+    tags.push(["x", await sha256HexString(bodyText)]);
+  }
+  const evt = finalizeEvent(
+    {
+      kind: 24242,
+      created_at: now,
+      tags,
+      content: `authorize ${action}`,
+    },
+    skBytes
+  );
+  return `Nostr ${btoa(JSON.stringify(evt))}`;
+}
+
+export async function fetchRelayVapidPublicKey(relayHttpUrl) {
+  const base = String(relayHttpUrl || "").replace(/\/+$/, "");
+  if (!base) throw new Error("Missing relay HTTP URL");
+  const resp = await fetch(`${base}/push/vapid-public-key`, {
+    method: "GET",
+    mode: "cors",
+    credentials: "omit",
+  });
+  if (!resp.ok) {
+    throw new Error(`Relay push unavailable (HTTP ${resp.status})`);
+  }
+  const data = await resp.json();
+  if (!data || !data.public_key) {
+    throw new Error("Relay did not return a VAPID public key");
+  }
+  return String(data.public_key).trim();
+}
+
+export async function registerRelayPushSubscription(relayHttpUrl, skHex, subscription) {
+  const base = String(relayHttpUrl || "").replace(/\/+$/, "");
+  if (!base) throw new Error("Missing relay HTTP URL");
+  const jsonSub =
+    subscription && typeof subscription.toJSON === "function"
+      ? subscription.toJSON()
+      : subscription;
+  const body = JSON.stringify({
+    endpoint: String((jsonSub && jsonSub.endpoint) || ""),
+    keys: {
+      p256dh: String((jsonSub && jsonSub.keys && jsonSub.keys.p256dh) || ""),
+      auth: String((jsonSub && jsonSub.keys && jsonSub.keys.auth) || ""),
+    },
+  });
+  const auth = await buildRelayHttpAuthHeader(skHex, "push_subscribe", body);
+  const resp = await fetch(`${base}/push/subscribe`, {
+    method: "PUT",
+    mode: "cors",
+    credentials: "omit",
+    headers: {
+      Authorization: auth,
+      "Content-Type": "application/json",
+    },
+    body,
+  });
+  if (!resp.ok) {
+    const detail = await resp.text().catch(() => "");
+    throw new Error(detail.trim() || `Push subscribe failed (HTTP ${resp.status})`);
+  }
+  return await resp.json();
+}
+
+export async function unregisterRelayPushSubscription(relayHttpUrl, skHex, endpoint = "") {
+  const base = String(relayHttpUrl || "").replace(/\/+$/, "");
+  if (!base) return { ok: false };
+  const auth = await buildRelayHttpAuthHeader(skHex, "push_unsubscribe");
+  const qs = endpoint ? `?endpoint=${encodeURIComponent(endpoint)}` : "";
+  const resp = await fetch(`${base}/push/subscribe${qs}`, {
+    method: "DELETE",
+    mode: "cors",
+    credentials: "omit",
+    headers: { Authorization: auth },
+  });
+  if (!resp.ok) return { ok: false };
+  return await resp.json().catch(() => ({ ok: true }));
 }

@@ -41,7 +41,7 @@ class DaemonConfig:
 class AskConfig:
     thinking_level: str = "high"
     timeout: int = 600
-    interactive_timeout: int = 120
+    interactive_timeout: int = 300
     max_parallel: int = 8
 
 
@@ -258,7 +258,7 @@ interval = 900           # seconds between sync cycles
 [ask]
 thinking_level = "high"       # off|minimal|low|medium|high|xhigh|max (Pi clamps per provider)
 timeout = 600                 # seconds (one-shot CLI / batch asks)
-interactive_timeout = 120     # seconds (interactive web/phone chat turns)
+interactive_timeout = 300     # seconds (interactive web/phone/peer chat turns)
 max_parallel = 8              # max daemon-owned temporary ask workers (0 = unlimited)
 
 # ── Capability installation paths ──────────────────────────────────────────

@@ -452,7 +452,7 @@ class WorkerManager:
         timeout: float,
     ) -> None:
         assert rec.target_peer is not None
-        wait_s = min(timeout, 180.0)
+        wait_s = min(timeout, 300.0)
         if self._peer_ask_fn is not None:
             res = self._peer_ask_fn(
                 {

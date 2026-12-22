@@ -209,6 +209,10 @@ def pi_ask(
     model_raw = kwargs.get("model")
     model = model_raw if isinstance(model_raw, str) and model_raw else None
     remote_readonly = bool(kwargs.get("remote_readonly", False))
+    allow_remember_raw = kwargs.get("allow_remember")
+    effective_allow_remember = (
+        (not remote_readonly) if allow_remember_raw is None else bool(allow_remember_raw)
+    )
     hop_count_raw = kwargs.get("hop_count")
     transport = transport_raw if isinstance(transport_raw, str) and transport_raw else "direct"
     transport_details_raw = kwargs.get("transport_details")
@@ -368,22 +372,24 @@ def pi_ask(
     try:
         now_formatted = format_now_for_prompt(datetime.now())
         if interactive_thread:
-            bundle = build_foreground_turn_bundle(
-                workspace_root,
-                db=db,
-                user_id=user_id,
-                question=question,
-                now=now_formatted,
-                home=home,
-                session_dir=session_dir,
-                selected_sources=selected_sources,
-                remote_readonly=remote_readonly,
-                hop_count=hop_count,
-                sender_name=sender_name,
-                space_id=space_id,
-                time_limit_s=timeout,
-                active_workers_summary=active_workers_summary,
-            )
+            bundle_kwargs: dict[str, Any] = {
+                "db": db,
+                "user_id": user_id,
+                "question": question,
+                "now": now_formatted,
+                "home": home,
+                "session_dir": session_dir,
+                "selected_sources": selected_sources,
+                "remote_readonly": remote_readonly,
+                "hop_count": hop_count,
+                "sender_name": sender_name,
+                "space_id": space_id,
+                "time_limit_s": timeout,
+                "active_workers_summary": active_workers_summary,
+            }
+            if _supports_kwarg(build_foreground_turn_bundle, "allow_remember"):
+                bundle_kwargs["allow_remember"] = effective_allow_remember
+            bundle = build_foreground_turn_bundle(workspace_root, **bundle_kwargs)
             prompt = str(bundle["user_message"])
             turn_context_payload = {
                 "customPrompt": bundle["custom_prompt"],
@@ -394,6 +400,7 @@ def pi_ask(
                 "mode": "remote_interactive" if remote_readonly else "foreground",
                 "blockingBudgetMs": blocking_budget_ms,
                 "waitWorkersDefault": wait_workers_default,
+                "allowRemember": effective_allow_remember,
                 "askHop": hop_count,
                 "askVisited": ",".join(visited_pubkeys) if visited_pubkeys else "",
             }
@@ -421,6 +428,8 @@ def pi_ask(
                 build_prompt_kwargs["include_live_telemetry"] = False
             if _supports_kwarg(build_prompt, "workspace_ro"):
                 build_prompt_kwargs["workspace_ro"] = effective_workspace_ro
+            if _supports_kwarg(build_prompt, "allow_remember"):
+                build_prompt_kwargs["allow_remember"] = effective_allow_remember
             prompt = build_prompt(workspace_root, **build_prompt_kwargs)
 
         if cancel_event is not None and cancel_event.is_set():
@@ -441,6 +450,7 @@ def pi_ask(
         if use_pool:
             from syke.daemon.ipc import (
                 AMBIENT_SANDBOX_SCOPES,
+                OWN_DEVICE_REMOTE_SCOPES,
                 REMOTE_READONLY_SCOPES,
                 get_active_scoped_registry,
                 ro_socket_path_for_user,
@@ -467,7 +477,14 @@ def pi_ask(
             active_registry_info = get_active_scoped_registry(user_id)
             if active_registry_info is not None:
                 registry, _ro_sock = active_registry_info
-                scopes = REMOTE_READONLY_SCOPES if remote_readonly else AMBIENT_SANDBOX_SCOPES
+                if remote_readonly:
+                    scopes = (
+                        OWN_DEVICE_REMOTE_SCOPES
+                        if (effective_allow_remember and hop_count <= 1)
+                        else REMOTE_READONLY_SCOPES
+                    )
+                else:
+                    scopes = AMBIENT_SANDBOX_SCOPES
                 allow_propose = bool(interactive_thread and context_id and hop_count <= 1)
                 tok = registry.register(
                     scopes=scopes,
@@ -481,6 +498,7 @@ def pi_ask(
                 if turn_context_payload is None:
                     turn_context_payload = {}
                 turn_context_payload["ipcToken"] = tok
+                turn_context_payload.setdefault("allowRemember", effective_allow_remember)
                 turn_context_payload.setdefault("askHop", hop_count)
                 turn_context_payload.setdefault(
                     "askVisited", ",".join(visited_pubkeys) if visited_pubkeys else ""
@@ -488,7 +506,11 @@ def pi_ask(
         elif remote_readonly:
             # Isolated full-quality Pi runtime with read-only, zero-internet tool sandbox
             # plus narrow local daemon IPC socket for 1-hop own-device peer asks.
-            from syke.daemon.ipc import ro_socket_path_for_user
+            from syke.daemon.ipc import (
+                OWN_DEVICE_REMOTE_SCOPES,
+                get_active_scoped_registry,
+                ro_socket_path_for_user,
+            )
             from syke.llm.pi_client import PiRuntime
 
             extra_env: dict[str, str] = {}
@@ -496,6 +518,21 @@ def pi_ask(
                 extra_env["SYKE_ASK_HOP"] = str(hop_count)
             if visited_pubkeys:
                 extra_env["SYKE_ASK_VISITED"] = ",".join(visited_pubkeys)
+            if effective_allow_remember and hop_count <= 1:
+                extra_env["SYKE_ALLOW_REMEMBER"] = "1"
+                active_registry_info = get_active_scoped_registry(user_id)
+                if active_registry_info is not None:
+                    registry, _ro_sock = active_registry_info
+                    tok = registry.register(
+                        scopes=OWN_DEVICE_REMOTE_SCOPES,
+                        hop_count=hop_count,
+                        visited_pubkeys=visited_pubkeys,
+                        remote_readonly=True,
+                        allow_runtime_propose=False,
+                        thread_id=context_id if (interactive_thread and context_id) else None,
+                    )
+                    per_turn_ipc_token = (registry, tok)
+                    extra_env["SYKE_IPC_TOKEN"] = tok
             runtime_kwargs: dict[str, Any] = {
                 "workspace_dir": workspace_root,
                 "session_dir": session_dir,
