@@ -23,6 +23,7 @@ from syke.net.crypto import b64url_decode, decrypt_json_blob, encrypt_json_blob
 from syke.net.devices import (
     active_peer_pubkeys,
     apply_verified_roster,
+    is_own_device_peer,
     load_devices_state,
     load_or_create_device_identity,
     save_devices_state,
@@ -2893,22 +2894,7 @@ def execute_remote_ask_job(
     active_turn_started = False
     progress_cb: Callable[[Any], None] | None = None
 
-    revoked_map = state.get("revoked") if isinstance(state.get("revoked"), dict) else {}
-    devices_map = state.get("devices") if isinstance(state.get("devices"), dict) else {}
-    sender_dev_info = devices_map.get(sender_lc) or devices_map.get(validated.sender_pubkey) or {}
-    sender_peer_kind = (
-        str(sender_dev_info.get("peer_kind") or "own_device").strip().lower()
-        if isinstance(sender_dev_info, dict)
-        else "own_device"
-    )
-    is_direct_own_device = (
-        validated.hop_count <= 1
-        and sender_lc not in {str(k).lower() for k in revoked_map}
-        and (
-            (bool(owner_pk) and sender_lc == owner_pk)
-            or (bool(sender_dev_info) and sender_peer_kind == "own_device")
-        )
-    )
+    is_direct_own_device = validated.hop_count <= 1 and is_own_device_peer(state, sender_lc)
 
     try:
         with thread_lock:

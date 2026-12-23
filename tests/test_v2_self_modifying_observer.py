@@ -274,6 +274,133 @@ def test_execute_remote_ask_own_device_detection_and_partial_timeout_recovery(
     assert captured[-1]["allow_remember"] is False
 
 
+def test_execute_remote_ask_own_device_parity_with_canonical_peers_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real devices.json stores paired peers under `peers` with `role: own_device`, not `devices`."""
+    from syke.net.devices import (
+        is_own_device_peer,
+        own_device_peer_pubkeys,
+        register_paired_peer,
+    )
+
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    dev = load_or_create_device_identity(home=home)
+    state = load_devices_state(home=home)
+    state["owner_pubkey"] = "f" * 64  # distinct from device pubkey, matching real meshes
+    state["this_device"] = {"pubkey": dev.pubkey_hex, "name": "saxenauts-mini", "cert_json": "{}"}
+    save_devices_state(state, home=home)
+
+    garuda_pk = "c" * 64
+    iphone_pk = "d" * 64
+    revoked_pk = "e" * 64
+    friend_role_pk = "1" * 64
+
+    register_paired_peer(
+        peer_pubkey=garuda_pk,
+        peer_name="garuda",
+        peer_os="Darwin",
+        cert_json="{}",
+        is_admin=True,
+        home=home,
+    )
+    register_paired_peer(
+        peer_pubkey=iphone_pk,
+        peer_name="iPhone",
+        peer_os="iOS",
+        cert_json="{}",
+        is_admin=False,
+        home=home,
+    )
+    state = load_devices_state(home=home)
+    assert "devices" not in state
+    assert state["peers"][garuda_pk]["role"] == "own_device"
+    state["peers"][revoked_pk] = {"pubkey": revoked_pk, "name": "OldPhone", "role": "own_device"}
+    state["revoked"] = {revoked_pk: 1_800_000_000}
+    state["peers"][friend_role_pk] = {
+        "pubkey": friend_role_pk,
+        "name": "Friend",
+        "role": "friend_device",
+    }
+    save_devices_state(state, home=home)
+
+    # Canonical helper checks
+    assert is_own_device_peer(state, garuda_pk) is True
+    assert is_own_device_peer(state, iphone_pk) is True
+    assert is_own_device_peer(state, revoked_pk) is False
+    assert is_own_device_peer(state, friend_role_pk) is False
+    assert set(own_device_peer_pubkeys(state)) == {garuda_pk, iphone_pk}
+
+    tm = ThreadManager(tmp_path / "threads.sqlite")
+    captured: list[dict[str, Any]] = []
+
+    def _fake_ask(**kwargs: Any) -> dict[str, Any]:
+        captured.append(dict(kwargs))
+        return {"ok": True, "answer": "Saved.", "metadata": {}}
+
+    monkeypatch.setattr(sync_mod, "_run_local_sidekick_ask", _fake_ask)
+    monkeypatch.setattr(sync_mod, "queue_envelope_to_peers", lambda **kw: ["env-1"])
+
+    def _make_env(sender_pk: str, sender_name: str, hop_count: int = 1) -> ValidatedEnvelope:
+        return ValidatedEnvelope(
+            sender_pubkey=sender_pk,
+            sender_name=sender_name,
+            envelope_id=f"env-{sender_pk[:6]}-{hop_count}",
+            msg_type="task/request",
+            wire_type="task/request",
+            proto="syke.protocol.v2",
+            sent_at=1_800_000_100,
+            ttl_s=600,
+            hop_count=hop_count,
+            visited_pubkeys=(),
+            payload={"task_id": f"job-{sender_pk[:6]}-{hop_count}", "question": "Remember Jan 2"},
+        )
+
+    assert (
+        sync_mod.execute_remote_ask_job(
+            _make_env(garuda_pk, "garuda", 1), home=home, thread_manager=tm
+        )
+        is True
+    )
+    assert captured[-1]["allow_remember"] is True
+
+    assert (
+        sync_mod.execute_remote_ask_job(
+            _make_env(iphone_pk, "iPhone", 1), home=home, thread_manager=tm
+        )
+        is True
+    )
+    assert captured[-1]["allow_remember"] is True
+
+    # Hop count > 1 MUST stay read-only even for own_device peers
+    assert (
+        sync_mod.execute_remote_ask_job(
+            _make_env(garuda_pk, "garuda", 2), home=home, thread_manager=tm
+        )
+        is True
+    )
+    assert captured[-1]["allow_remember"] is False
+
+    # Revoked and friend-role peers MUST stay read-only
+    assert (
+        sync_mod.execute_remote_ask_job(
+            _make_env(revoked_pk, "OldPhone", 1), home=home, thread_manager=tm
+        )
+        is True
+    )
+    assert captured[-1]["allow_remember"] is False
+
+    assert (
+        sync_mod.execute_remote_ask_job(
+            _make_env(friend_role_pk, "Friend", 1), home=home, thread_manager=tm
+        )
+        is True
+    )
+    assert captured[-1]["allow_remember"] is False
+
+
 # ── 4. Transactional post-commit wake outbox ────────────────────────────────
 
 

@@ -548,5 +548,73 @@ def revoke_device(name_or_pubkey: str, *, home: Path | None = None) -> tuple[str
 
 
 def active_peer_pubkeys(state: dict[str, Any]) -> list[str]:
-    revoked = set(state.get("revoked", {}).keys())
-    return [pk for pk in state.get("peers", {}) if pk not in revoked]
+    revoked = {
+        str(k).strip().lower()
+        for k in (state.get("revoked") if isinstance(state.get("revoked"), dict) else {})
+    }
+    peers = state.get("peers") if isinstance(state.get("peers"), dict) else {}
+    return [pk for pk in peers if str(pk).strip().lower() not in revoked]
+
+
+def peer_info_map(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Merge lowercased pubkey -> peer info from canonical ``peers`` and legacy ``devices``."""
+    merged: dict[str, dict[str, Any]] = {}
+    for key in ("devices", "peers"):
+        raw = state.get(key)
+        if not isinstance(raw, dict):
+            continue
+        for pk, info in raw.items():
+            pk_lc = str(pk).strip().lower()
+            if pk_lc and isinstance(info, dict):
+                merged[pk_lc] = info
+    return merged
+
+
+def is_own_device_entry(info: dict[str, Any] | None) -> bool:
+    """Return True iff a paired-device entry is an own_device (fail-closed on non-own kinds)."""
+    if not isinstance(info, dict):
+        return False
+    peer_kind = str(info.get("peer_kind") or "").strip().lower()
+    role = str(info.get("role") or "").strip().lower()
+    if peer_kind and peer_kind != "own_device":
+        return False
+    if role and role != "own_device":
+        return False
+    return True
+
+
+def is_own_device_peer(state: dict[str, Any], pubkey: str) -> bool:
+    """Return True iff ``pubkey`` is a non-revoked owner or paired ``own_device`` peer."""
+    pk_lc = str(pubkey or "").strip().lower()
+    if not pk_lc:
+        return False
+    revoked = {
+        str(k).strip().lower()
+        for k in (state.get("revoked") if isinstance(state.get("revoked"), dict) else {})
+    }
+    if pk_lc in revoked:
+        return False
+    owner_pk = str(state.get("owner_pubkey") or "").strip().lower()
+    if owner_pk and pk_lc == owner_pk:
+        return True
+    return is_own_device_entry(peer_info_map(state).get(pk_lc))
+
+
+def own_device_peer_pubkeys(state: dict[str, Any]) -> list[str]:
+    """Return active, non-revoked, non-self ``own_device`` peer pubkeys."""
+    this_pk = str((state.get("this_device") or {}).get("pubkey") or "").strip().lower()
+    revoked = {
+        str(k).strip().lower()
+        for k in (state.get("revoked") if isinstance(state.get("revoked"), dict) else {})
+    }
+    peers = peer_info_map(state)
+    out: list[str] = []
+    seen: set[str] = set()
+    for pk in list(active_peer_pubkeys(state)) + list(peers.keys()):
+        pk_lc = str(pk).strip().lower()
+        if not pk_lc or pk_lc in seen or pk_lc == this_pk or pk_lc in revoked:
+            continue
+        seen.add(pk_lc)
+        if is_own_device_entry(peers.get(pk_lc)):
+            out.append(pk_lc)
+    return out

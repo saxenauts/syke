@@ -2,6 +2,12 @@
 
 All notable changes to Syke are documented here.
 
+## [0.7.1] - 2026-12-23
+
+### Fixes
+
+- Fixed own-device remote write parity (`syke_remember` and key-free `page_save` from paired phones, browsers, and sibling co-admin Macs): `devices.json` stores paired devices under `"peers"` with `"role": "own_device"`, whereas `execute_remote_ask_job` and `wake_outbox` checked legacy `"devices"` / `"peer_kind"` keys and silently kept remote own-device sessions read-only. Consolidated peer own-device checks into canonical `syke.net.devices` helpers (`peer_info_map`, `is_own_device_entry`, `is_own_device_peer`, `own_device_peer_pubkeys`) with fail-closed non-own/revoked handling and regression tests against real `register_paired_peer` state.
+
 ## [0.7.0] - 2026-12-22
 
 ### Internal self-modifying observer, opt-in E2EE Web Push & monthly spend cap

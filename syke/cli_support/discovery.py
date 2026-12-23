@@ -738,7 +738,7 @@ def build_orientation_payload(
             {
                 "name": pname,
                 "pubkey_prefix": pk_lc[:12],
-                "peer_kind": "own_device",
+                "peer_kind": str(info.get("peer_kind") or info.get("role") or "own_device"),
                 "os": pos,
                 "is_admin": bool(info.get("is_admin", False)),
                 "liveness": liveness,

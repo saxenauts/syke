@@ -117,28 +117,12 @@ def _action_fingerprint(action_type: str, item: dict[str, Any]) -> str:
 
 def _own_device_peer_pubkeys(*, home: Path | None = None) -> list[str]:
     try:
-        from syke.net.devices import active_peer_pubkeys, load_devices_state
+        from syke.net.devices import load_devices_state, own_device_peer_pubkeys
 
         state = load_devices_state(home=home)
         if not str((state.get("this_device") or {}).get("cert_json") or ""):
             return []
-        this_pk = str((state.get("this_device") or {}).get("pubkey") or "").lower()
-        revoked = {str(p).lower() for p in (state.get("revoked") or {})}
-        devices = state.get("devices") if isinstance(state.get("devices"), dict) else {}
-        out: list[str] = []
-        for pk in active_peer_pubkeys(state):
-            pk_lc = str(pk).strip().lower()
-            if not pk_lc or pk_lc == this_pk or pk_lc in revoked:
-                continue
-            info = devices.get(pk_lc) or devices.get(pk) or {}
-            peer_kind = (
-                str(info.get("peer_kind") or "own_device").strip().lower()
-                if isinstance(info, dict)
-                else "own_device"
-            )
-            if peer_kind == "own_device":
-                out.append(pk_lc)
-        return out
+        return own_device_peer_pubkeys(state)
     except Exception:
         return []
 
