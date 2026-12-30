@@ -96,7 +96,6 @@ _HIDDEN_COMPAT_REGISTRY: dict[str, tuple[str, str]] = {
 }
 
 PRIMARY_COMMANDS: tuple[str, ...] = tuple(_PRIMARY_REGISTRY.keys())
-ADVANCED_COMMANDS: tuple[str, ...] = ()
 
 
 def _fast_default_user() -> str:
@@ -389,10 +388,6 @@ def cli(
         verbose=verbose,
         file_logging=ctx.invoked_subcommand != "setup",
     )
-
-
-# Back-compat export for any callers importing SykeGroup
-SykeGroup = LazySykeGroup
 
 
 if __name__ == "__main__":

@@ -92,10 +92,6 @@ def classify_provider_error(error: str | None) -> str:
     return ""
 
 
-def is_fatal_provider_error(error: str | None) -> bool:
-    return classify_provider_error(error) in {"billing", "auth"}
-
-
 def parse_retry_after_seconds(error: str | None) -> float | None:
     """Extract a retry delay hint in seconds (e.g. 'Please retry in 59.5s', 'retry-after: 12')."""
     match = _RETRY_SECONDS_RE.search(str(error or ""))
@@ -745,10 +741,6 @@ class PiRuntime:
         """Queue a follow-up message to run immediately after the current turn settles."""
         return self._send_request({"type": "follow_up", "message": message}, timeout=timeout)
 
-    def clear_queue(self, *, timeout: float = 5.0) -> dict[str, Any]:
-        """Clear pending steering and follow-up messages."""
-        return self._send_request({"type": "clear_queue"}, timeout=timeout)
-
     def switch_session(self, session_path: str | Path, *, timeout: float = 15.0) -> dict[str, Any]:
         """Switch an idle warm Pi runtime to an existing JSONL session file."""
         path_str = str(Path(session_path).expanduser().resolve())
@@ -758,26 +750,6 @@ class PiRuntime:
         )
         if not response.get("cancelled"):
             self._current_session_file = path_str
-        return response
-
-    def set_model(
-        self,
-        provider: str,
-        model_id: str,
-        *,
-        thinking_level: str | None = None,
-        timeout: float = 10.0,
-    ) -> dict[str, Any]:
-        """Switch model via RPC and ALWAYS re-apply thinking_level (Pi setModel resets it)."""
-        target_thinking = thinking_level or self._active_thinking_level
-        response = self._send_request(
-            {"type": "set_model", "provider": provider, "modelId": model_id},
-            timeout=timeout,
-        )
-        self.provider = provider
-        self.model = model_id
-        if target_thinking in THINKING_LEVELS:
-            self.set_thinking_level(target_thinking, timeout=timeout)
         return response
 
     def set_turn_context(
@@ -794,28 +766,6 @@ class PiRuntime:
             {"type": "set_turn_context", "context": context, "reset": bool(reset)},
             timeout=timeout,
         )
-
-    def get_messages(self, *, timeout: float = 10.0) -> list[dict[str, Any]]:
-        """Return messages in the active Pi session."""
-        resp = self._send_request({"type": "get_messages"}, timeout=timeout)
-        messages = resp.get("messages") if isinstance(resp, dict) else None
-        return messages if isinstance(messages, list) else []
-
-    def compact(
-        self,
-        *,
-        custom_instructions: str | None = None,
-        timeout: float = 60.0,
-    ) -> dict[str, Any]:
-        """Trigger manual compaction on the active Pi session."""
-        cmd: dict[str, Any] = {"type": "compact"}
-        if custom_instructions:
-            cmd["customInstructions"] = custom_instructions
-        return self._send_request(cmd, timeout=timeout)
-
-    @property
-    def current_session_file(self) -> str | None:
-        return self._current_session_file
 
     def stop(self) -> None:
         """Stop the Pi process gracefully."""

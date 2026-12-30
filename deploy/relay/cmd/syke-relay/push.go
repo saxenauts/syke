@@ -36,7 +36,7 @@ const (
 	defaultPushTimeout   = 6 * time.Second
 	maxConcurrentPushes  = 16
 	vapidJWTExpiry       = 12 * time.Hour
-	pushTTLSections      = "86400"
+	pushTTLSeconds       = "86400"
 	pushActionSubscribe  = "push_subscribe"
 	pushActionUnsub      = "push_unsubscribe"
 )
@@ -346,13 +346,6 @@ func (ph *PushHub) MarkOffline(pubkeyHex string) {
 	ph.mu.Unlock()
 }
 
-func (ph *PushHub) IsOnline(pubkeyHex string) bool {
-	pk := strings.ToLower(strings.TrimSpace(pubkeyHex))
-	ph.mu.Lock()
-	defer ph.mu.Unlock()
-	return ph.online[pk] > 0
-}
-
 func (ph *PushHub) SubscriptionCount() int {
 	total := 0
 	_ = ph.db.View(func(tx *bolt.Tx) error {
@@ -586,7 +579,7 @@ func (ph *PushHub) sendTickle(pubkeyHex string, sub pushSubscription) {
 		return
 	}
 	req.Header.Set("Authorization", authHdr)
-	req.Header.Set("TTL", pushTTLSections)
+	req.Header.Set("TTL", pushTTLSeconds)
 	req.Header.Set("Urgency", "normal")
 	req.ContentLength = 0
 

@@ -56,10 +56,6 @@ export function canonicalMessageType(rawType) {
   return LEGACY_TYPE_MAP[rawType] || rawType;
 }
 
-export function isAcceptedMessageType(rawType) {
-  return VALID_V2_TYPES.has(canonicalMessageType(rawType));
-}
-
 export function parsePeerCapabilities(rawCaps) {
   if (!rawCaps || typeof rawCaps !== "object") return {};
   const caps = { ...rawCaps };
@@ -497,21 +493,6 @@ export async function saveAskThreads(state) {
     norm.threads = kept;
   }
   await idbSet("ask_threads_v2", norm);
-}
-
-export async function loadAskThread() {
-  const state = await loadAskThreads();
-  return (state.threads && state.threads.auto && state.threads.auto.messages) || [];
-}
-
-export async function saveAskThread(items) {
-  const state = await loadAskThreads();
-  const auto = state.threads.auto || createEmptyThread(null);
-  const trimmed = Array.isArray(items) ? items.slice(-MAX_ASK_THREAD) : [];
-  auto.messages = trimmed;
-  auto.updatedAt = Math.floor(Date.now() / 1000);
-  state.threads.auto = auto;
-  await saveAskThreads(state);
 }
 
 export function extractPageRefsFromText(text) {
@@ -1412,10 +1393,10 @@ export function sendPeerPing(sock, paired, receiverPubkey, pingId) {
   );
 }
 
-export function applyMonotonicStreamUpdate(currentState, payload, maxChars = 16000) {
+export function applyMonotonicStreamUpdate(currentState, payload, maxChars = 100000) {
   const curText = String((currentState && currentState.partialText) || "");
   const curSeq = Number((currentState && currentState.lastSeq) || 0);
-  const cap = Math.max(1, Number(maxChars) || 16000);
+  const cap = Math.max(1, Number(maxChars) || 100000);
 
   const attachSteerMeta = (res) => {
     if (payload && typeof payload.steered === "boolean") {

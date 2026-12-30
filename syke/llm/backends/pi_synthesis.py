@@ -93,22 +93,13 @@ from syke.runtime.workspace import (
 logger = logging.getLogger(__name__)
 
 INCOMING_RECORD_BATCH_LIMIT = 32
-INCOMING_RECORD_CONTEXT_CHAR_LIMIT = 4000
-INCOMING_RECORD_PREVIEW_CHAR_LIMIT = 2000
+INCOMING_RECORD_CONTEXT_CHAR_LIMIT = 48000
+INCOMING_RECORD_PREVIEW_CHAR_LIMIT = 12000
 MAX_ACCEPTANCE_REPAIR_PROMPTS = 3
 
 
 class _SynthesisCommitFailed(RuntimeError):
     """Raised inside the post-synthesis transaction to trigger rollback."""
-
-
-_EMPTY_FIRST_MEMEX_MARKERS = (
-    "no durable user/project memories",
-    "no durable memories",
-    "no memories have been recorded",
-    "no harness adapters",
-    "no adapters installed",
-)
 
 
 # ── Post-cycle validation ────────────────────────────────────────────
@@ -482,13 +473,6 @@ def _discovered_source_file_counts(
         if count:
             counts[spec.source] = count
     return counts
-
-
-def _looks_like_empty_first_memex(content: str | None) -> bool:
-    if not content:
-        return True
-    body = strip_memex_header(content).lower()
-    return any(marker in body for marker in _EMPTY_FIRST_MEMEX_MARKERS)
 
 
 def _first_run_bootstrap_prompt(source_file_counts: dict[str, int]) -> str:
@@ -1330,8 +1314,9 @@ def pi_synthesize(
                             memory_count_after = int(db.get_graph_stats(user_id)["memories"])
                             current_memex = _current_memex_content(db, user_id)
                             if (
-                                memory_count_after <= pre_memory_count
-                                and _looks_like_empty_first_memex(current_memex)
+                                memory_count_after == 0
+                                or not current_memex
+                                or not strip_memex_header(current_memex).strip()
                             ):
                                 sources = ", ".join(
                                     f"{source}={count}"

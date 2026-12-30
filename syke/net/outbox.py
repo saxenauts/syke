@@ -296,13 +296,6 @@ class NetOutboxDB:
                 (envelope_id, int(time.time())),
             )
 
-    def is_event_seen(self, event_id: str) -> bool:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM seen_event_ids WHERE event_id = ?", (event_id,)
-            ).fetchone()
-        return row is not None
-
     def load_seen_event_ids(self) -> set[str]:
         with self._connect() as conn:
             rows = conn.execute("SELECT event_id FROM seen_event_ids").fetchall()

@@ -40,9 +40,6 @@ def invalidate_pi_catalog_cache() -> None:
         _CATALOG_CACHE_VALUE = None
 
 
-clear_pi_catalog_cache = invalidate_pi_catalog_cache
-
-
 def _stat_fingerprint(path: Path) -> tuple[int, int] | None:
     try:
         st = path.stat()

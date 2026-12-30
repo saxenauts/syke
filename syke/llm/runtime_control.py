@@ -2319,16 +2319,3 @@ class RuntimeProposalExecutor:
         }
         self._emit_update(on_update, applied)
         return applied
-
-
-_executor_lock = threading.Lock()
-_executor: RuntimeProposalExecutor | None = None
-
-
-def get_runtime_proposal_executor() -> RuntimeProposalExecutor:
-    """Return the process-wide RuntimeProposalExecutor singleton."""
-    global _executor
-    with _executor_lock:
-        if _executor is None:
-            _executor = RuntimeProposalExecutor()
-        return _executor

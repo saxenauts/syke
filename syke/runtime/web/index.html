@@ -2605,7 +2605,6 @@ const S = {
   askTarget: "local",
   threads: [],
   threadsLoaded: false,
-  threadsApiAvailable: false,
   activeThreadId: null,
   activeThreadWorkers: [],
   activeThreadProposals: [],
@@ -2615,9 +2614,6 @@ const S = {
   sseMode: "none",
   sseLastEventId: "",
   askMessages: [],
-  askActiveJobId: null,
-  askActiveMsgId: null,
-  askPollTimer: null,
   askElapsedTimer: null,
   askFallbackTimer: null,
   // Graph / Timeline state (contract preserved for test_web_ui.cjs & test_memory_navigation.cjs)
@@ -4454,8 +4450,6 @@ function buildAskPageCards(text) {
 }
 
 function stopAskPolling() {
-  clearIntervalSafe(S.askPollTimer);
-  S.askPollTimer = null;
   clearIntervalSafe(S.askElapsedTimer);
   S.askElapsedTimer = null;
   clearIntervalSafe(S.askFallbackTimer);
@@ -4804,7 +4798,6 @@ async function loadThreads({ preserveActive = true } = {}) {
     S.threads = Array.isArray(data.threads) ? data.threads.map(t => ({ ...t })) : [];
     S.spaces = Array.isArray(data.spaces) ? data.spaces.map(sp => ({ ...sp })) : [];
     S.threadsLoaded = true;
-    S.threadsApiAvailable = true;
 
     const savedId = safeStorageGet("syke.activeThreadId");
     let targetId = preserveActive ? S.activeThreadId : null;
@@ -4871,8 +4864,6 @@ function startNewThread({ target = S.askTarget, spaceId = S.activeSpaceId } = {}
   S.askMessages = [];
   S.activeThreadWorkers = [];
   S.activeThreadProposals = [];
-  S.askActiveJobId = null;
-  S.askActiveMsgId = null;
   safeStorageRemove("syke.activeThreadId");
   renderAskThreadBar();
   renderAskPeers();
@@ -6210,7 +6201,7 @@ function renderAskThread({ scrollToBottom = false } = {}) {
       stopBtn.type = "button";
       stopBtn.className = "btn btn-stop";
       stopBtn.textContent = "Stop";
-      stopBtn.addEventListener("click", () => stopActiveThread(msg.jobId, msg.id));
+      stopBtn.addEventListener("click", () => stopActiveThread(msg.id));
       actions.appendChild(stopBtn);
     } else {
       const timeLabel = fmtChatTime(msg.createdAt || msg.startedAtMs);
@@ -6288,119 +6279,17 @@ function renderAskThread({ scrollToBottom = false } = {}) {
   }
 }
 
-async function pollAskStatus(jobId, msgId) {
-  if (!jobId || S.askActiveJobId !== jobId) return;
-  const msg = S.askMessages.find(m => m.id === msgId);
-  if (!msg || msg.status !== "working") {
-    stopAskPolling();
-    return;
+async function stopActiveThread(msgId) {
+  if (!S.activeThreadId) return;
+  const activeMsg = S.askMessages.find(m => m.id === msgId)
+    || [...S.askMessages].reverse().find(m => m.role === "syke" && m.status === "working");
+  if (activeMsg) {
+    activeMsg.statusMessage = "Stopping…";
+    if (!updateStreamingMessageInPlace(activeMsg)) renderAskThread();
   }
   try {
-    const res = await fetch(`/api/ask/status?id=${encodeURIComponent(jobId)}`, {
-      credentials: "same-origin",
-      headers: localReadHeaders(),
-    });
-    if (res.status === 404) {
-      msg.missingCount = (msg.missingCount || 0) + 1;
-      if (msg.missingCount >= 2) {
-        stopAskPolling();
-        S.askActiveJobId = null;
-        S.askActiveMsgId = null;
-        msg.status = "error";
-        msg.error = "Ask session expired or the daemon restarted.";
-        msg.partialText = "";
-        renderAskThread();
-      }
-      return;
-    }
-    if (!res.ok) return;
-    msg.missingCount = 0;
-    const d = await res.json();
-    if (S.askActiveJobId !== jobId) return;
-
-    const status = String(d.status || "").toLowerCase();
-    if (typeof d.elapsed_s === "number" && Number.isFinite(d.elapsed_s) && d.elapsed_s >= 0) {
-      msg.startedAtMs = Date.now() - Math.round(d.elapsed_s * 1000);
-    }
-    if (d.target_name || d.machine || d.peer_name) {
-      msg.targetLabel = String(d.target_name || d.machine || d.peer_name);
-    }
-    if (d.status_message || d.stage) {
-      msg.statusMessage = String(d.status_message || d.stage);
-    } else if (status === "queued") {
-      msg.statusMessage = `Queued for ${msg.targetLabel || "peer"} — waiting for wake…`;
-    }
-    if (typeof d.partial_text === "string" && d.partial_text) {
-      msg.partialText = d.partial_text;
-    } else if (typeof d.partial === "string" && d.partial) {
-      msg.partialText = d.partial;
-    }
-
-    if (status === "completed" || status === "done" || status === "ok") {
-      stopAskPolling();
-      S.askActiveJobId = null;
-      S.askActiveMsgId = null;
-      msg.status = "done";
-      msg.text = String(d.answer || d.output_text || d.text || d.result || msg.partialText || "");
-      msg.partialText = "";
-      renderAskThread({ scrollToBottom: true });
-      if (msg.text && msg.text.includes("#page=")) loadPages();
-    } else if (status === "cancelled" || status === "canceled") {
-      stopAskPolling();
-      S.askActiveJobId = null;
-      S.askActiveMsgId = null;
-      msg.status = "cancelled";
-      msg.text = msg.partialText ? `${msg.partialText}\n\nStopped before completion.` : "Stopped.";
-      msg.partialText = "";
-      renderAskThread();
-    } else if (status === "error" || status === "failed" || status === "timeout" || status === "expired") {
-      stopAskPolling();
-      S.askActiveJobId = null;
-      S.askActiveMsgId = null;
-      msg.status = "error";
-      msg.error = String(d.error || d.status_message || (status === "expired" ? "Ask expired before the peer answered." : "Ask failed."));
-      msg.partialText = "";
-      renderAskThread();
-    } else {
-      renderAskThread();
-    }
+    await localPost(`/api/threads/${encodeURIComponent(S.activeThreadId)}/stop`, {});
   } catch {}
-}
-
-async function cancelAskJob(jobId, msgId) {
-  stopAskPolling();
-  const msg = S.askMessages.find(m => m.id === msgId);
-  if (msg && msg.status === "working") {
-    msg.cancelledEarly = !jobId;
-    msg.status = "cancelled";
-    msg.text = msg.partialText ? `${msg.partialText}\n\nStopped before completion.` : "Stopped.";
-    msg.partialText = "";
-  }
-  S.askActiveJobId = null;
-  S.askActiveMsgId = null;
-  renderAskThread();
-
-  if (jobId) {
-    try {
-      await localPost("/api/ask/cancel", { job_id: jobId, id: jobId });
-    } catch {}
-  }
-}
-
-async function stopActiveThread(legacyJobId, msgId) {
-  if (S.activeThreadId) {
-    const activeMsg = S.askMessages.find(m => m.id === msgId)
-      || [...S.askMessages].reverse().find(m => m.role === "syke" && m.status === "working");
-    if (activeMsg) {
-      activeMsg.statusMessage = "Stopping…";
-      if (!updateStreamingMessageInPlace(activeMsg)) renderAskThread();
-    }
-    try {
-      await localPost(`/api/threads/${encodeURIComponent(S.activeThreadId)}/stop`, {});
-    } catch {}
-    return;
-  }
-  await cancelAskJob(legacyJobId || S.askActiveJobId, msgId || S.askActiveMsgId);
 }
 
 async function ensureActiveThreadForSend() {
@@ -6430,79 +6319,6 @@ async function ensureActiveThreadForSend() {
   return data.thread.id;
 }
 
-async function submitAskLegacy(question, target, targetLabel) {
-  if (S.askPending) return;
-  S.askPending = true;
-  const userId = `u-${makeNonce()}`;
-  const msgId = `a-${makeNonce()}`;
-  const history = S.askMessages
-    .filter(m => (m.role === "user" || m.role === "syke") && m.text)
-    .slice(-10)
-    .map(m => ({ role: m.role === "user" ? "user" : "assistant", text: m.text }));
-  S.askMessages.push({
-    id: userId,
-    role: "user",
-    text: question,
-    status: "completed",
-    startedAtMs: Date.now(),
-  });
-  const pendingMsg = {
-    id: msgId,
-    role: "syke",
-    status: "working",
-    statusMessage: target === "local" ? "Thinking…" : `Asking ${targetLabel}…`,
-    question,
-    targetLabel,
-    text: "",
-    partialText: "",
-    startedAtMs: Date.now(),
-  };
-  S.askMessages.push(pendingMsg);
-  S.askActiveMsgId = msgId;
-  renderAskThread({ scrollToBottom: true });
-  try {
-    const res = await localPost("/api/ask/start", {
-      question,
-      target,
-      conversation: history,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.status === 401) {
-      S.peersUnlockHint = String((data && data.unlock_hint) || DEFAULT_WEB_UNLOCK_HINT).trim();
-      pendingMsg.status = "error";
-      pendingMsg.error = S.peersUnlockHint;
-      S.askPending = false;
-      S.askActiveMsgId = null;
-      renderAskThread({ scrollToBottom: true });
-      return;
-    }
-    if (!res.ok || data.ok === false || !data.job_id) {
-      throw new Error((data && data.error) || `HTTP ${res.status}`);
-    }
-    S.askActiveJobId = data.job_id;
-    pendingMsg.jobId = data.job_id;
-    if (data.status_message) {
-      pendingMsg.statusMessage = data.status_message;
-    } else if (data.status === "queued") {
-      pendingMsg.statusMessage = `Queued for ${targetLabel} — waiting for wake…`;
-    }
-    renderAskThread({ scrollToBottom: true });
-    if (S.askPollTimer) clearInterval(S.askPollTimer);
-    S.askPollTimer = setInterval(() => {
-      if (S.askActiveJobId && S.askActiveMsgId) {
-        pollAskStatus(S.askActiveJobId, S.askActiveMsgId);
-      }
-    }, 1000);
-  } catch (err) {
-    pendingMsg.status = "error";
-    pendingMsg.error = String((err && err.message) || err || "Could not reach Syke daemon.");
-    S.askPending = false;
-    S.askActiveJobId = null;
-    S.askActiveMsgId = null;
-    renderAskThread({ scrollToBottom: true });
-  }
-}
-
 async function submitAsk(overrideQuestion) {
   const input = $("#ask-input");
   const question = overrideQuestion != null ? String(overrideQuestion).trim() : (input ? input.value.trim() : "");
@@ -6515,9 +6331,6 @@ async function submitAsk(overrideQuestion) {
 
   const target = S.askTarget || "local";
   const targetLabel = target === "local" ? (S.machineName || "This computer") : target;
-  if (!S.threadsApiAvailable) {
-    return submitAskLegacy(question, target, targetLabel);
-  }
   const isWorking = isActiveThreadWorking();
 
   try {

@@ -20,9 +20,9 @@ from syke.net.peer_state import read_paired_peers_readonly
 
 logger = logging.getLogger(__name__)
 
-PENDING_OVERLAY_MAX_RECORDS = 15
-PENDING_OVERLAY_MAX_CHARS = 3000
-PENDING_OVERLAY_ITEM_MAX_CHARS = 400
+PENDING_OVERLAY_MAX_RECORDS = 50
+PENDING_OVERLAY_MAX_CHARS = 24000
+PENDING_OVERLAY_ITEM_MAX_CHARS = 4000
 
 
 def format_now_for_prompt(dt: datetime) -> str:
@@ -237,7 +237,7 @@ def _build_peer_awareness_lines(
         return []
     base = (home or Path.home()).expanduser().resolve()
     mesh_peers_dir = base / ".syke" / "mesh" / "peers"
-    listed = ", ".join(f"{p['name']} ({p['liveness']})" for p in peers[:8])
+    listed = ", ".join(f"{p['name']} ({p['liveness']})" for p in peers[:32])
     lines = [f"- Paired peers: {listed}."]
     if hop_count < 2:
         if live_chat:
@@ -287,10 +287,10 @@ def _resolve_machine_name(home: Path | None = None) -> str:
     return "this-machine"
 
 
-def _sanitize_meta_attr(value: str) -> str:
+def _sanitize_meta_attr(value: str, *, max_len: int = 64) -> str:
     """Keep XML-style <turn_meta> attribute values single-line and well-formed."""
     cleaned = " ".join(str(value or "").split()).strip()
-    return cleaned.replace('"', "").replace("<", "").replace(">", "")[:64]
+    return cleaned.replace('"', "").replace("<", "").replace(">", "")[:max_len]
 
 
 def _format_time_limit(time_limit_s: float | None) -> str:
@@ -559,7 +559,7 @@ def _read_space_memex_section(
         return None, ""
     try:
         from syke.memory.learned import read_regular_text
-        from syke.spaces import load_spaces
+        from syke.spaces import load_spaces, space_memex_path
 
         cfg = load_spaces()
         sp = cfg.get_space(space_id)
@@ -567,10 +567,7 @@ def _read_space_memex_section(
             return None, ""
         if sp.local_only and not allow_local_only:
             return None, ""
-        if sp.local_only:
-            memex_path = workspace_root / "spaces" / sp.id / "MEMEX.md"
-        else:
-            memex_path = workspace_root / "memex" / "spaces" / f"{sp.id}.md"
+        memex_path = space_memex_path(workspace_root, sp)
         if not memex_path.is_file():
             return sp.name, ""
         text = read_regular_text(memex_path).strip()
@@ -708,7 +705,7 @@ def build_foreground_turn_bundle(
         "`daemon.interval`)."
     )
     if peers:
-        peer_names = ", ".join(p["name"] for p in peers[:8])
+        peer_names = ", ".join(p["name"] for p in peers[:32])
         substrate_lines.append(f"- Paired peers: {peer_names}.")
         if hop_count < 2:
             substrate_lines.append(
@@ -741,8 +738,8 @@ def build_foreground_turn_bundle(
     if space_id:
         meta_attrs.append(f'space="{_sanitize_meta_attr(space_id)}"')
     if peers:
-        peer_str = ", ".join(f"{p['name']}:{p['liveness']}" for p in peers[:6])
-        meta_attrs.append(f'peers="{_sanitize_meta_attr(peer_str)}"')
+        peer_str = ", ".join(f"{p['name']}:{p['liveness']}" for p in peers[:32])
+        meta_attrs.append(f'peers="{_sanitize_meta_attr(peer_str, max_len=1024)}"')
     if time_limit_s and time_limit_s > 0:
         meta_attrs.append(f'time_limit_s="{int(time_limit_s)}"')
 

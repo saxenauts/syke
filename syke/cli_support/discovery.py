@@ -10,7 +10,6 @@ import json
 import os
 import platform
 import re
-import secrets
 import socket
 import sqlite3
 import sys
@@ -419,21 +418,6 @@ def _safe_peer_md_name(name: str, pk: str) -> str:
     return (cleaned or f"peer-{pk[:8]}")[:48] + ".md"
 
 
-def _write_orientation_cache(home: Path, payload: dict[str, Any]) -> None:
-    """Persist atomic ~/.syke/state/orientation.json (0600) best-effort without slowing CLI."""
-    try:
-        state_dir = home / ".syke" / "state"
-        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = state_dir / "orientation.json"
-        tmp = state_dir / f".orientation.{os.getpid()}.{secrets.token_hex(3)}.tmp"
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        if sys.platform != "win32":
-            os.chmod(tmp, 0o600)
-        tmp.replace(target)
-    except OSError:
-        pass
-
-
 def _fast_spaces_probe(home: Path) -> list[dict[str, Any]]:
     """<1ms stdlib-only read of ~/.syke/spaces.json into compact summaries."""
     raw = _read_json_safe(home / ".syke" / "spaces.json", {})
@@ -607,7 +591,6 @@ def build_orientation_payload(
     user_id: str,
     *,
     home: Path | None = None,
-    write_cache: bool = True,
     allow_ipc_fallback: bool = True,
 ) -> dict[str, Any]:
     """Build the <50ms Agent Orientation Card (identity, peers, pages, health, actions)."""
@@ -632,8 +615,6 @@ def build_orientation_payload(
             out.setdefault("ok", True)
             out.setdefault("command", "syke --json")
             out["timing_ms"] = int((time.monotonic() - t0) * 1000)
-            if write_cache:
-                _write_orientation_cache(root, out)
             return out
 
     if network_denied:
@@ -1089,8 +1070,6 @@ def build_orientation_payload(
         "error": None,
         "next_actions": next_actions,
     }
-    if write_cache:
-        _write_orientation_cache(root, payload)
     return payload
 
 

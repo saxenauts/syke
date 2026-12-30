@@ -167,10 +167,6 @@ def save_network_config(cfg: NetworkConfig, *, home: Path | None = None) -> Path
     return path
 
 
-def has_owner_identity(*, home: Path | None = None) -> bool:
-    return (_keys_dir(home=home) / "owner.nsec").is_file()
-
-
 def archive_orphan_owner_key(*, home: Path | None = None) -> Path | None:
     """Move an existing unused local owner.nsec aside when joining as a non-admin peer."""
     kdir = _keys_dir(home=home)

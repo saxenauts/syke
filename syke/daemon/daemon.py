@@ -26,8 +26,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO, cast
@@ -712,33 +711,6 @@ class SykeDaemon:
             return False
         return self._scoped_ipc_registry.revoke(token)
 
-    @contextmanager
-    def scoped_ipc_token(
-        self,
-        *,
-        scopes: Iterable[str],
-        hop_count: int = 0,
-        visited_pubkeys: Iterable[str] = (),
-        worker_depth: int = 0,
-        remote_readonly: bool | None = None,
-        allow_runtime_propose: bool = False,
-        thread_id: str | None = None,
-    ) -> Iterator[str]:
-        """Context manager binding a scoped IPC token for the duration of a sandboxed run."""
-        token = self.register_scoped_token(
-            scopes=scopes,
-            hop_count=hop_count,
-            visited_pubkeys=visited_pubkeys,
-            worker_depth=worker_depth,
-            remote_readonly=remote_readonly,
-            allow_runtime_propose=allow_runtime_propose,
-            thread_id=thread_id,
-        )
-        try:
-            yield token
-        finally:
-            self.revoke_scoped_token(token)
-
     def _handle_ipc_peer_notes(self, peer_needle: str | None, limit: int = 20) -> dict[str, Any]:
         from syke.net.ask_remote import resolve_peer_target
         from syke.net.peer_state import PeerStateDB
@@ -830,7 +802,6 @@ class SykeDaemon:
 
         return build_orientation_payload(
             self.user_id,
-            write_cache=False,
             allow_ipc_fallback=False,
         )
 
@@ -1194,7 +1165,7 @@ class SykeDaemon:
                     msg_type="peer/note",
                     payload={
                         "topic": topic,
-                        "summary": text[:2000],
+                        "summary": text[:16000],
                         "origin_device": dev.pubkey_hex,
                         "no_rebroadcast": True,
                     },

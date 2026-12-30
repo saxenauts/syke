@@ -150,12 +150,6 @@ class SetupStatus:
         self._status_cm = None
 
 
-def redact_secret(value: str) -> str:
-    if not value:
-        return "***"
-    return f"*** ({len(value)} chars)"
-
-
 def render_section(title: str) -> None:
     console.print(f"\n[bold]{title}[/bold]")
 

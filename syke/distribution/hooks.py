@@ -20,7 +20,6 @@ log = logging.getLogger(__name__)
 
 SYKE_MARKER_START = "<!-- syke:start -->"
 SYKE_MARKER_END = "<!-- syke:end -->"
-HOOK_MARKER_PREFIX = "syke-hook-"
 
 _AGY_RULES_MD = """\
 ---
@@ -56,7 +55,6 @@ _SESSION_START_FOOTER_MESH = (
     "record via `syke record [--share]`; save user-requested HTML via `syke page save <file.html>`. "
     "NEVER auto-run `syke share`."
 )
-_SESSION_START_FOOTER = _SESSION_START_FOOTER_MESH
 
 _MESH_SNIPPET = """\
 def _build_mesh_line() -> str:
@@ -125,7 +123,7 @@ def _build_mesh_line() -> str:
         for pk_lc, info, name in active_peers:
             ts = last_seen_map.get(pk_lc, 0)
             if ts <= 0:
-                state = "unknown"
+                state = "asleep"
             elif now - ts <= 900:
                 state = "awake"
             elif now - ts <= 3600:
@@ -144,7 +142,17 @@ def _build_mesh_line() -> str:
             is_browser = (
                 any(
                     m in os_name.lower()
-                    for m in ("browser", "ipad", "iphone", "macintel", "ios", "android")
+                    for m in (
+                        "browser",
+                        "ipad",
+                        "iphone",
+                        "macintel",
+                        "ios",
+                        "android",
+                        "mobile",
+                        "phone",
+                        "pwa",
+                    )
                 )
                 or is_client_name
             )

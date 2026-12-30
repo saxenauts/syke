@@ -48,17 +48,6 @@ def _normalize_runtime_key(
     )
 
 
-def get_pi_runtime() -> PiRuntime:
-    """Get the active Pi runtime instance. Raises if not started."""
-    with _runtime_lock:
-        if _runtime is None:
-            raise RuntimeError(
-                "Pi runtime not initialized. "
-                "Start the daemon with runtime='pi' or call start_pi_runtime()."
-            )
-        return _runtime
-
-
 def start_pi_runtime(
     workspace_dir: str | Path,
     session_dir: str | Path,

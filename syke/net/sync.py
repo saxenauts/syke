@@ -695,63 +695,6 @@ def _make_remote_ask_progress_callback(
     return _ProgressCallback()
 
 
-def _call_local_sidekick_ask_compat(
-    *,
-    question: str,
-    user_id: str | None,
-    hop_count: int,
-    visited_pubkeys: list[str],
-    on_event: Callable[[Any], None] | None,
-    cancel_event: threading.Event | None,
-    on_runtime_ready: Callable[[Any], None] | None,
-    sender_name: str | None,
-    context_id: str | None,
-    home: Path | None,
-    thinking_level: str | None = None,
-    session_file: str | None = None,
-    interactive_thread: bool = False,
-    use_pool: bool = False,
-    space_id: str | None = None,
-    allow_remember: bool = False,
-) -> dict[str, Any]:
-    """Call `_run_local_sidekick_ask`, passing optional new kwargs only if accepted.
-
-    Preserves compatibility with test doubles that monkeypatch `_run_local_sidekick_ask`
-    using the legacy 4-argument signature.
-    """
-    call_kwargs: dict[str, Any] = {
-        "question": question,
-        "user_id": user_id,
-        "hop_count": hop_count,
-        "visited_pubkeys": visited_pubkeys,
-    }
-    optional = {
-        "on_event": on_event,
-        "cancel_event": cancel_event,
-        "on_runtime_ready": on_runtime_ready,
-        "sender_name": sender_name,
-        "context_id": context_id,
-        "home": home,
-        "thinking_level": thinking_level,
-        "session_file": session_file,
-        "interactive_thread": interactive_thread,
-        "use_pool": use_pool,
-        "space_id": space_id,
-        "allow_remember": allow_remember,
-    }
-    try:
-        sig = inspect.signature(_run_local_sidekick_ask)
-        accepts_var_kw = any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-        for key, value in optional.items():
-            if accepts_var_kw or key in sig.parameters:
-                call_kwargs[key] = value
-    except (TypeError, ValueError):
-        pass
-    return _run_local_sidekick_ask(**call_kwargs)
-
-
 def cancel_remote_ask_job(
     task_id: str,
     *,
@@ -1294,8 +1237,8 @@ def _sanitize_worker_for_wire(worker: dict[str, Any]) -> dict[str, Any]:
         "target_peer": str(worker.get("target_peer") or "")[:80],
         "status": str(worker.get("status") or "running"),
         "status_message": str(worker.get("status_message") or "")[:200],
-        "summary": str(worker.get("summary") or "")[:300],
-        "error": str(worker.get("error") or "")[:200],
+        "summary": str(worker.get("summary") or "")[:16000],
+        "error": str(worker.get("error") or "")[:4000],
         "created_at": float(worker.get("created_at") or 0),
         "updated_at": float(worker.get("updated_at") or 0),
     }
@@ -1330,7 +1273,7 @@ def _sanitize_proposal_for_wire(proposal: dict[str, Any]) -> dict[str, Any]:
         "params": safe_params if isinstance(safe_params, dict) else {},
         "needs_api_key": bool(proposal.get("needs_api_key")),
         "status": str(proposal.get("status") or "pending"),
-        "result_message": str(proposal.get("result_message") or "")[:500],
+        "result_message": str(proposal.get("result_message") or "")[:4000],
         "oauth_url": str(proposal.get("oauth_url") or "")[:2000],
         "oauth_code": str(proposal.get("oauth_code") or "")[:128],
         "oauth_instructions": str(proposal.get("oauth_instructions") or "")[:500],
@@ -3062,7 +3005,7 @@ def execute_remote_ask_job(
             )
 
             try:
-                ans_payload = _call_local_sidekick_ask_compat(
+                ans_payload = _run_local_sidekick_ask(
                     question=effective_question,
                     user_id=user_id,
                     hop_count=validated.hop_count,

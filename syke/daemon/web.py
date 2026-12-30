@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from syke.config import ASK_MAX_PARALLEL, user_control_dir, user_syke_db_path
+from syke.config import user_control_dir, user_syke_db_path
 from syke.config_file import THINKING_LEVELS
 from syke.control import get_receipt, list_receipts
 from syke.daemon.daemon import LOG_PATH
@@ -66,10 +66,8 @@ LOG_LINES_MAX = 500
 MAX_PAGE_HTML_BYTES = 25 * 1024 * 1024  # 25 MiB cap on resolved page HTML
 PAGE_CACHE_MAX_ENTRIES = 16
 PAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024  # 32 MiB bounded LRU cache
-LOCAL_ASK_MAX_PROMPT_CHARS = 8_000
-LOCAL_ASK_MAX_PARTIAL_CHARS = 16_000
-LOCAL_ASK_MAX_HISTORY_JOBS = 64
-MAX_POST_BODY_BYTES = 65_536
+LOCAL_ASK_MAX_PROMPT_CHARS = 100_000
+MAX_POST_BODY_BYTES = 256 * 1024
 
 _PAGE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{6,64}$")
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -1246,11 +1244,7 @@ def query_peers() -> dict[str, Any]:
     }
 
 
-# ─── Local Ask Session Manager ──────────────────────────────────────────────
-
-
-class _AskConcurrencyError(RuntimeError):
-    """Raised when concurrent local asks exceed ASK_MAX_PARALLEL."""
+# ─── Local Ask Helpers ──────────────────────────────────────────────────────
 
 
 def _format_ask_prompt(
@@ -1294,255 +1288,6 @@ def _format_ask_prompt(
     else:
         parts.append(question)
     return "\n\n".join(parts)
-
-
-class _LocalAskJob:
-    def __init__(self, job_id: str, target_name: str, question: str) -> None:
-        now = int(time.time())
-        self.job_id = job_id
-        self.target_name = target_name
-        self.question = question
-        self.status = "working"  # working | completed | failed | canceled
-        self.status_message = f"{target_name} is thinking…"
-        self.partial_text = ""
-        self.answer = ""
-        self.error = ""
-        self.metadata: dict[str, Any] = {}
-        self.created_at = now
-        self.updated_at = now
-        self.cancel_event = threading.Event()
-
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "job_id": self.job_id,
-            "target": "local",
-            "target_name": self.target_name,
-            "status": self.status,
-            "status_message": self.status_message,
-            "partial_text": self.partial_text,
-            "answer": self.answer,
-            "error": self.error,
-            "metadata": dict(self.metadata),
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-        }
-
-
-class _LocalAskManager:
-    """Manages bounded concurrent local Syke asks triggered from the local loopback web UI."""
-
-    def __init__(
-        self,
-        user_id: str,
-        *,
-        local_ask_fn: Callable[..., tuple[str, dict[str, object]]] | None = None,
-        max_parallel: int | None = None,
-    ) -> None:
-        self.user_id = user_id
-        self._local_ask_fn = local_ask_fn
-        limit = max(1, int(max_parallel if max_parallel is not None else ASK_MAX_PARALLEL))
-        self._sem = threading.Semaphore(limit)
-        self._lock = threading.Lock()
-        self._jobs: OrderedDict[str, _LocalAskJob] = OrderedDict()
-
-    def _invoke_ask(
-        self,
-        question: str,
-        *,
-        on_event: Callable[[Any], None],
-        thinking_level: str | None,
-        cancel_event: threading.Event,
-    ) -> tuple[str, dict[str, object]]:
-        if self._local_ask_fn is not None:
-            fn = self._local_ask_fn
-            try:
-                sig = inspect.signature(fn)
-                params = sig.parameters
-                accepts_var_kw = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
-                call_kwargs: dict[str, Any] = {}
-                if accepts_var_kw or "thinking_level" in params:
-                    call_kwargs["thinking_level"] = thinking_level
-                if accepts_var_kw or "cancel_event" in params:
-                    call_kwargs["cancel_event"] = cancel_event
-                if accepts_var_kw or "on_event" in params:
-                    call_kwargs["on_event"] = on_event
-                    return fn(question, **call_kwargs)
-                positional = [
-                    p
-                    for p in params.values()
-                    if p.kind
-                    in (
-                        inspect.Parameter.POSITIONAL_ONLY,
-                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    )
-                ]
-                if len(positional) >= 2:
-                    return fn(question, on_event, **call_kwargs)
-                return fn(question, **call_kwargs)
-            except (TypeError, ValueError):
-                return fn(question, on_event, thinking_level=thinking_level)
-
-        from syke.cli_support.context import get_db
-        from syke.llm.backends.pi_ask import pi_ask
-
-        with get_db(self.user_id) as db:
-            return pi_ask(
-                db,
-                self.user_id,
-                question,
-                on_event=on_event,
-                thinking_level=thinking_level,
-                cancel_event=cancel_event,
-                transport="local_web",
-            )
-
-    def _prune_locked(self) -> None:
-        while len(self._jobs) > LOCAL_ASK_MAX_HISTORY_JOBS:
-            evicted = False
-            for jid, job in list(self._jobs.items()):
-                if job.status != "working":
-                    self._jobs.pop(jid, None)
-                    evicted = True
-                    break
-            if not evicted:
-                break
-
-    def start_local_ask(
-        self,
-        *,
-        question: str,
-        page_context: dict[str, Any] | None = None,
-        conversation: list[dict[str, Any]] | None = None,
-        thinking_level: str | None = None,
-    ) -> dict[str, Any]:
-        if len(question) > LOCAL_ASK_MAX_PROMPT_CHARS:
-            raise ValueError(f"question exceeds {LOCAL_ASK_MAX_PROMPT_CHARS} character limit")
-
-        if not self._sem.acquire(blocking=False):
-            raise _AskConcurrencyError("Too many concurrent local asks; try again shortly.")
-
-        target_name = _this_machine_name()
-        effective_question = _format_ask_prompt(
-            question,
-            machine_name=target_name,
-            page_context=page_context,
-            conversation=conversation,
-        )
-        job_id = f"l_ask_{secrets.token_hex(8)}"
-        job = _LocalAskJob(job_id, target_name, question)
-
-        with self._lock:
-            self._jobs[job_id] = job
-            self._prune_locked()
-
-        def _worker() -> None:
-            from syke.net.sync import _classify_tool_status, _known_paired_peer_names
-
-            try:
-                if job.cancel_event.is_set():
-                    with self._lock:
-                        job.status = "canceled"
-                        job.error = "Canceled by user"
-                        job.updated_at = int(time.time())
-                    return
-
-                known_peers = _known_paired_peer_names()
-
-                def _on_event(event: Any) -> None:
-                    if job.cancel_event.is_set():
-                        return
-                    evt_type = str(getattr(event, "type", "") or "").strip().lower()
-                    # Never leak internal chain-of-thought.
-                    if evt_type == "thinking":
-                        return
-                    with self._lock:
-                        if job.cancel_event.is_set() or job.status != "working":
-                            return
-                        if evt_type == "tool_call":
-                            tool_name = str(getattr(event, "content", "") or "tool")
-                            meta = getattr(event, "metadata", None)
-                            raw_args = meta.get("input") if isinstance(meta, dict) else None
-                            job.status_message = _classify_tool_status(
-                                tool_name, raw_args, known_peers=known_peers
-                            )
-                            job.updated_at = int(time.time())
-                        elif evt_type == "text":
-                            delta = str(getattr(event, "content", "") or "")
-                            if delta:
-                                if len(job.partial_text) < LOCAL_ASK_MAX_PARTIAL_CHARS:
-                                    remaining = LOCAL_ASK_MAX_PARTIAL_CHARS - len(job.partial_text)
-                                    job.partial_text += delta[:remaining]
-                                job.status_message = "Writing answer…"
-                                job.updated_at = int(time.time())
-
-                answer, meta = self._invoke_ask(
-                    effective_question,
-                    on_event=_on_event,
-                    thinking_level=thinking_level,
-                    cancel_event=job.cancel_event,
-                )
-                meta_dict = dict(meta) if isinstance(meta, dict) else {}
-                with self._lock:
-                    job.updated_at = int(time.time())
-                    job.metadata = meta_dict
-                    if job.cancel_event.is_set() or meta_dict.get("canceled"):
-                        job.status = "canceled"
-                        job.error = "Canceled by user"
-                    elif meta_dict.get("error"):
-                        job.status = "failed"
-                        job.error = str(meta_dict.get("error") or answer or "Ask failed")
-                    else:
-                        job.status = "completed"
-                        job.answer = str(answer or "")
-                        job.status_message = "Done"
-            except Exception as exc:
-                with self._lock:
-                    job.updated_at = int(time.time())
-                    if job.cancel_event.is_set():
-                        job.status = "canceled"
-                        job.error = "Canceled by user"
-                    else:
-                        job.status = "failed"
-                        job.error = str(exc)
-            finally:
-                self._sem.release()
-
-        try:
-            thread = threading.Thread(
-                target=_worker, name=f"syke-web-ask-{job_id[-6:]}", daemon=True
-            )
-            thread.start()
-        except Exception:
-            self._sem.release()
-            raise
-
-        return {
-            "ok": True,
-            "job_id": job_id,
-            "target": "local",
-            "target_name": target_name,
-            "status": "working",
-        }
-
-    def get_status(self, job_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            return job.snapshot() if job is not None else None
-
-    def cancel(self, job_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None:
-                return None
-            job.cancel_event.set()
-            if job.status == "working":
-                job.status = "canceled"
-                job.error = "Canceled by user"
-                job.updated_at = int(time.time())
-            return job.snapshot()
 
 
 def _format_remote_job_status(job: dict[str, Any]) -> dict[str, Any]:
@@ -2917,11 +2662,6 @@ def _extract_host_and_port(host_header: str | None) -> tuple[str, int | None]:
     return host, port
 
 
-def _extract_host(host_header: str | None) -> str:
-    host, _port = _extract_host_and_port(host_header)
-    return host
-
-
 def _extract_cookie_value(cookie_header: str | None, name: str) -> str | None:
     if not cookie_header:
         return None
@@ -3091,7 +2831,6 @@ def make_handler(
     session_token: str | None = None,
     pair_requires_session: bool | None = None,
     local_ask_fn: Callable[..., tuple[str, dict[str, object]]] | None = None,
-    ask_max_parallel: int | None = None,
     poke_net_fn: Callable[[], None] | None = None,
     thread_manager: ThreadManager | None = None,
     worker_manager: WorkerManager | None = None,
@@ -3101,11 +2840,6 @@ def make_handler(
 ) -> type[BaseHTTPRequestHandler]:
     db_path_factory = lambda: str(user_syke_db_path(user_id))  # noqa: E731
     pair_mgr = _LocalPairManager(user_id, poke_net_fn=poke_net_fn)
-    ask_mgr = _LocalAskManager(
-        user_id,
-        local_ask_fn=local_ask_fn,
-        max_parallel=ask_max_parallel,
-    )
     effective_thread_manager = (
         thread_manager
         if thread_manager is not None
@@ -3462,125 +3196,6 @@ def make_handler(
                     self._send_json(status, {"ok": False, "error": str(exc), "code": exc.code})
                     return
                 self._send_json(200, {"ok": True, "peers": results})
-                return
-
-            if path == "/api/ask/start":
-                question = str(body.get("question") or "").strip()
-                if not question:
-                    self._send_json(400, {"ok": False, "error": "question is required"})
-                    return
-                if len(question) > LOCAL_ASK_MAX_PROMPT_CHARS:
-                    self._send_json(
-                        400,
-                        {
-                            "ok": False,
-                            "error": (
-                                f"question exceeds {LOCAL_ASK_MAX_PROMPT_CHARS} character limit"
-                            ),
-                        },
-                    )
-                    return
-
-                raw_thinking = body.get("thinking_level")
-                thinking_level: str | None = None
-                if raw_thinking is not None and str(raw_thinking).strip():
-                    cand = str(raw_thinking).strip().lower()
-                    if cand not in THINKING_LEVELS:
-                        self._send_json(
-                            400,
-                            {
-                                "ok": False,
-                                "error": (
-                                    f"invalid thinking_level {raw_thinking!r}; "
-                                    f"expected one of: {', '.join(THINKING_LEVELS)}"
-                                ),
-                            },
-                        )
-                        return
-                    thinking_level = cand
-
-                page_context = (
-                    body.get("page_context") if isinstance(body.get("page_context"), dict) else None
-                )
-                conversation = (
-                    body.get("conversation") if isinstance(body.get("conversation"), list) else None
-                )
-                target_raw = str(body.get("target") or "local").strip()
-                raw_peer_pubkey = body.get("peer_pubkey")
-                peer_pubkey = (
-                    raw_peer_pubkey.strip()
-                    if isinstance(raw_peer_pubkey, str) and raw_peer_pubkey.strip()
-                    else ""
-                )
-
-                if (not target_raw or target_raw.lower() == "local") and not peer_pubkey:
-                    try:
-                        started = ask_mgr.start_local_ask(
-                            question=question,
-                            page_context=page_context,
-                            conversation=conversation,
-                            thinking_level=thinking_level,
-                        )
-                    except _AskConcurrencyError as exc:
-                        self._send_json(429, {"ok": False, "error": str(exc)})
-                        return
-                    except ValueError as exc:
-                        self._send_json(400, {"ok": False, "error": str(exc)})
-                        return
-                    self._send_json(200, started)
-                    return
-
-                from syke.net.ask_remote import RemotePeerError, send_remote_peer_ask
-
-                peer_needle = peer_pubkey or target_raw
-                try:
-                    job = send_remote_peer_ask(
-                        peer_needle=peer_needle,
-                        question=question,
-                        user_id=user_id,
-                        wait_s=0.0,
-                        ack_timeout_s=0.0,
-                        queue_if_asleep=True,
-                        allow_ipc_fallback=False,
-                        page_context=page_context,
-                        conversation=conversation,
-                        thinking_level=thinking_level,
-                    )
-                except RemotePeerError as exc:
-                    status = 404 if exc.code == "PEER_NOT_FOUND" else 400
-                    self._send_json(status, {"ok": False, "error": str(exc), "code": exc.code})
-                    return
-
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "job_id": str(job.get("job_id") or ""),
-                        "target": "peer",
-                        "target_name": str(job.get("target_name") or target_raw),
-                        "status": str(job.get("status") or "queued"),
-                    },
-                )
-                return
-
-            if path == "/api/ask/cancel":
-                job_id = str(body.get("job_id") or body.get("id") or "").strip()
-                if not job_id:
-                    self._send_json(400, {"ok": False, "error": "job_id is required"})
-                    return
-                if job_id.startswith("l_ask_"):
-                    snap = ask_mgr.cancel(job_id)
-                    if snap is None:
-                        self._send_json(404, {"ok": False, "error": "ask job not found"})
-                    else:
-                        self._send_json(200, snap)
-                    return
-
-                snap = _cancel_outbound_remote_job(job_id, user_id, poke_net_fn=poke_net_fn)
-                if snap is None:
-                    self._send_json(404, {"ok": False, "error": "ask job not found"})
-                else:
-                    self._send_json(200, snap)
                 return
 
             if path == "/api/threads":
@@ -4022,30 +3637,6 @@ def make_handler(
                 self._send_json(200, query_peers())
                 return
 
-            if path == "/api/ask/status":
-                if not self._require_linux_session():
-                    return
-                job_id = (qs.get("id") or [""])[0].strip()
-                if not job_id:
-                    self._send_json(400, {"ok": False, "error": "id is required"})
-                    return
-                if job_id.startswith("l_ask_"):
-                    snap = ask_mgr.get_status(job_id)
-                    if snap is None:
-                        self._send_json(404, {"ok": False, "error": "ask job not found"})
-                    else:
-                        self._send_json(200, snap)
-                    return
-
-                from syke.net.outbox import NetOutboxDB
-
-                job = NetOutboxDB().get_remote_job(job_id)
-                if job is None:
-                    self._send_json(404, {"ok": False, "error": "ask job not found"})
-                else:
-                    self._send_json(200, _format_remote_job_status(job))
-                return
-
             if path == "/api/current-graph":
                 self._send_json(200, query_current_graph(db_path_factory(), user_id))
                 return
@@ -4091,12 +3682,6 @@ def make_handler(
                 except ValueError:
                     lines = 200
                 self._send_json(200, query_log_tail(lines))
-                return
-
-            if path == "/api/spaces":
-                if not self._require_linux_session():
-                    return
-                self._send_json(200, {"ok": True, "spaces": _load_spaces_list()})
                 return
 
             if path == "/api/threads":
@@ -4151,22 +3736,6 @@ def make_handler(
                 )
                 return
 
-            if path == "/api/runtime/proposals":
-                if not self._require_linux_session():
-                    return
-                thread_filter = (qs.get("thread_id") or [""])[0].strip() or None
-                if thread_filter is not None and not _THREAD_ID_RE.fullmatch(thread_filter):
-                    self._send_json(400, {"ok": False, "error": "invalid thread_id"})
-                    return
-                raw_limit = (qs.get("limit") or ["20"])[0]
-                try:
-                    limit = max(1, min(100, int(raw_limit)))
-                except ValueError:
-                    limit = 20
-                proposals = _list_proposals(thread_id=thread_filter, limit=limit)
-                self._send_json(200, {"ok": True, "proposals": proposals})
-                return
-
             if path == "/api/pair/status":
                 if not self._require_linux_session():
                     return
@@ -4207,7 +3776,6 @@ class SykeWebServer:
         *,
         local_ask_fn: Callable[..., tuple[str, dict[str, object]]] | None = None,
         pair_requires_session: bool | None = None,
-        ask_max_parallel: int | None = None,
         poke_net_fn: Callable[[], None] | None = None,
         thread_manager: ThreadManager | None = None,
         worker_manager: WorkerManager | None = None,
@@ -4218,7 +3786,6 @@ class SykeWebServer:
         self.html_path = html_path
         self.local_ask_fn = local_ask_fn
         self.pair_requires_session = pair_requires_session
-        self.ask_max_parallel = ask_max_parallel
         self.poke_net_fn = poke_net_fn
         self._thread_manager: ThreadManager | None = thread_manager
         self.worker_manager = worker_manager
@@ -4273,7 +3840,6 @@ class SykeWebServer:
                 session_token=self.web_session_token,
                 pair_requires_session=self.pair_requires_session,
                 local_ask_fn=self.local_ask_fn,
-                ask_max_parallel=self.ask_max_parallel,
                 poke_net_fn=self.poke_net_fn,
                 thread_manager=tm,
                 worker_manager=self.worker_manager,

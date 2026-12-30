@@ -427,6 +427,7 @@ function registerSykeNativeAgentTools(pi, { env, readOnly, noIpc, getTurnContext
             "synthesis.thinking_level",
             "synthesis.timeout",
             "daemon.interval",
+            "budget.monthly_usd",
           ],
           description: "Target ~/.syke/config.toml setting key for propose_update_config.",
         },

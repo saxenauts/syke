@@ -57,7 +57,7 @@ const HEX64_RE = /^[0-9a-f]{64}$/i;
 const THEME_KEY = "syke_viewer_theme";
 const AUTO_RELOAD_SHA_KEY = "syke_auto_reload_sha";
 const UPDATE_CHECK_MIN_INTERVAL_MS = 60_000;
-const MAX_PARTIAL_TEXT_CHARS = 16000;
+const MAX_PARTIAL_TEXT_CHARS = 100000;
 const MAX_PAGE_CARDS_PER_MSG = 6;
 
 // --- DOM References ---
@@ -402,7 +402,7 @@ function formatSharedAskPrefill({ q = "", title = "", url = "" } = {}) {
   } else {
     out = meta.join("\n");
   }
-  return out.slice(0, 8000);
+  return out.slice(0, 32000);
 }
 
 function b64urlToBytes(str) {
@@ -4362,24 +4362,8 @@ async function activatePairedViewer(
             }
           }
 
-          const incomingPartial =
-            typeof payload.partial_text === "string"
-              ? payload.partial_text
-              : payload.status && typeof payload.status.partial_text === "string"
-                ? payload.status.partial_text
-                : null;
           if (streamRes.partialText !== (entry.partialText || "")) {
             entry.partialText = streamRes.partialText.slice(0, MAX_PARTIAL_TEXT_CHARS);
-          } else if (
-            incomingPartial === null &&
-            typeof payload.delta === "string" &&
-            payload.delta &&
-            typeof payload.offset !== "number"
-          ) {
-            entry.partialText = `${entry.partialText || ""}${payload.delta}`.slice(
-              0,
-              MAX_PARTIAL_TEXT_CHARS
-            );
           }
 
           // Reset the working idle deadline on EVERY received task/update heartbeat

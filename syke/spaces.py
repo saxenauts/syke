@@ -265,10 +265,6 @@ def resolve_space_for_path(
     return load_spaces(home=home).resolve_for_path(path)
 
 
-def is_path_local_only(path: str | Path | None, *, home: Path | None = None) -> bool:
-    return load_spaces(home=home).is_path_local_only(path)
-
-
 def local_only_deny_paths(
     workspace_root: Path | None = None,
     *,

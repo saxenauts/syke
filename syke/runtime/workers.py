@@ -179,21 +179,6 @@ class WorkerManager:
         self._lock = threading.Lock()
         self._workers: dict[str, WorkerRecord] = {}
 
-    def set_callbacks(
-        self,
-        *,
-        on_update: Callable[[dict[str, Any]], None] | None = None,
-        on_complete: Callable[[WorkerRecord], None] | None = None,
-        peer_ask_fn: Callable[..., dict[str, Any]] | None = None,
-    ) -> None:
-        with self._lock:
-            if on_update is not None:
-                self._on_update = on_update
-            if on_complete is not None:
-                self._on_complete = on_complete
-            if peer_ask_fn is not None:
-                self._peer_ask_fn = peer_ask_fn
-
     def list_for_thread(self, thread_id: str) -> list[dict[str, Any]]:
         with self._lock:
             items = [w.to_public_dict() for w in self._workers.values() if w.thread_id == thread_id]

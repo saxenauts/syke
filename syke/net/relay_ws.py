@@ -76,27 +76,6 @@ class RelayClient:
         failed = {str(k): str(v) for k, v in out.failed.items()}
         return len(out.success), failed
 
-    async def fetch_gift_wraps(
-        self,
-        *,
-        for_pubkey_hex: str | None = None,
-        since_ts: int | None = None,
-        limit: int = 200,
-        timeout_s: float = 5.0,
-    ) -> list[Event]:
-        """Fetch one page of NIP-59 gift wraps (prefer fetch_gift_wraps_paginated for catch-up)."""
-        pk = PublicKey.parse(for_pubkey_hex) if for_pubkey_hex else self.keys.public_key()
-        flt = Filter().kind(Kind(1059)).pubkey(pk).limit(limit)
-        if since_ts is not None and since_ts > 0:
-            fuzzed_since = max(0, since_ts - GIFT_WRAP_LOOKBACK_S)
-            flt = flt.since(Timestamp.from_secs(fuzzed_since))
-        return list(
-            await self.client.fetch_events(
-                ReqTarget.auto([flt]),
-                timedelta(seconds=timeout_s),
-            )
-        )
-
     async def fetch_gift_wraps_paginated(
         self,
         *,

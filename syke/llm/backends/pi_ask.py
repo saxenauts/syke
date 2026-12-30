@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 import threading
@@ -44,17 +43,6 @@ def _resolve_ask_thinking_level(override: str | None = None) -> str:
     return level
 
 
-def _supports_kwarg(fn: Any, name: str) -> bool:
-    """Return True if ``fn`` accepts keyword argument ``name`` directly or via ``**kwargs``."""
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    if name in sig.parameters:
-        return True
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-
-
 def abort_pi_runtime(runtime: Any, *, allow_terminate: bool = False) -> None:
     """Best-effort non-blocking abort of an in-flight Pi runtime prompt.
 
@@ -65,10 +53,7 @@ def abort_pi_runtime(runtime: Any, *, allow_terminate: bool = False) -> None:
     abort_fn = getattr(runtime, "abort", None)
     if callable(abort_fn):
         try:
-            if _supports_kwarg(abort_fn, "allow_terminate"):
-                abort_fn(allow_terminate=allow_terminate)
-            else:
-                abort_fn()
+            abort_fn()
             return
         except Exception:
             logger.debug("Pi runtime abort() failed", exc_info=True)
@@ -392,24 +377,23 @@ def pi_ask(
     try:
         now_formatted = format_now_for_prompt(datetime.now())
         if interactive_thread:
-            bundle_kwargs: dict[str, Any] = {
-                "db": db,
-                "user_id": user_id,
-                "question": question,
-                "now": now_formatted,
-                "home": home,
-                "session_dir": session_dir,
-                "selected_sources": selected_sources,
-                "remote_readonly": remote_readonly,
-                "hop_count": hop_count,
-                "sender_name": sender_name,
-                "space_id": space_id,
-                "time_limit_s": timeout,
-                "active_workers_summary": active_workers_summary,
-            }
-            if _supports_kwarg(build_foreground_turn_bundle, "allow_remember"):
-                bundle_kwargs["allow_remember"] = effective_allow_remember
-            bundle = build_foreground_turn_bundle(workspace_root, **bundle_kwargs)
+            bundle = build_foreground_turn_bundle(
+                workspace_root,
+                db=db,
+                user_id=user_id,
+                question=question,
+                now=now_formatted,
+                home=home,
+                session_dir=session_dir,
+                selected_sources=selected_sources,
+                remote_readonly=remote_readonly,
+                allow_remember=effective_allow_remember,
+                hop_count=hop_count,
+                sender_name=sender_name,
+                space_id=space_id,
+                time_limit_s=timeout,
+                active_workers_summary=active_workers_summary,
+            )
             prompt = str(bundle["user_message"])
             turn_context_payload = {
                 "customPrompt": bundle["custom_prompt"],
@@ -426,31 +410,26 @@ def pi_ask(
             }
         else:
             effective_workspace_ro = bool(remote_readonly or use_pool)
-            build_prompt_kwargs: dict[str, Any] = {
-                "db": db,
-                "user_id": user_id,
-                "context": "ask",
-                "now": now_formatted,
-                "selected_sources": selected_sources,
-                "session_dir": session_dir,
-                "operation_id": run_id,
-                "condition": "ordinary",
-                "answer_obligation": question,
-                "time_limit_s": timeout,
-                "remote_readonly": remote_readonly,
-                "hop_count": hop_count,
-            }
-            if home is not None and _supports_kwarg(build_prompt, "home"):
-                build_prompt_kwargs["home"] = home
-            if sender_name is not None and _supports_kwarg(build_prompt, "sender_name"):
-                build_prompt_kwargs["sender_name"] = sender_name
-            if _supports_kwarg(build_prompt, "include_live_telemetry"):
-                build_prompt_kwargs["include_live_telemetry"] = False
-            if _supports_kwarg(build_prompt, "workspace_ro"):
-                build_prompt_kwargs["workspace_ro"] = effective_workspace_ro
-            if _supports_kwarg(build_prompt, "allow_remember"):
-                build_prompt_kwargs["allow_remember"] = effective_allow_remember
-            prompt = build_prompt(workspace_root, **build_prompt_kwargs)
+            prompt = build_prompt(
+                workspace_root,
+                db=db,
+                user_id=user_id,
+                context="ask",
+                now=now_formatted,
+                home=home,
+                selected_sources=selected_sources,
+                session_dir=session_dir,
+                operation_id=run_id,
+                condition="ordinary",
+                answer_obligation=question,
+                time_limit_s=timeout,
+                remote_readonly=remote_readonly,
+                workspace_ro=effective_workspace_ro,
+                allow_remember=effective_allow_remember,
+                hop_count=hop_count,
+                sender_name=sender_name,
+                include_live_telemetry=False,
+            )
 
         if cancel_event is not None and cancel_event.is_set():
             return _canceled_return()
@@ -553,30 +532,25 @@ def pi_ask(
                     )
                     per_turn_ipc_token = (registry, tok)
                     extra_env["SYKE_IPC_TOKEN"] = tok
-            runtime_kwargs: dict[str, Any] = {
-                "workspace_dir": workspace_root,
-                "session_dir": session_dir,
-                "model": model,
-                "remote_readonly": True,
-                "daemon_socket_path": ro_socket_path_for_user(user_id),
-                "extra_env": extra_env,
-            }
-            if effective_deny_paths and _supports_kwarg(PiRuntime.__init__, "extra_deny_paths"):
-                runtime_kwargs["extra_deny_paths"] = effective_deny_paths
-            if _supports_kwarg(PiRuntime.__init__, "thinking_level"):
-                runtime_kwargs["thinking_level"] = ask_thinking_level
-            isolated_runtime = PiRuntime(**runtime_kwargs)
+            isolated_runtime = PiRuntime(
+                workspace_dir=workspace_root,
+                session_dir=session_dir,
+                model=model,
+                thinking_level=ask_thinking_level,
+                remote_readonly=True,
+                extra_deny_paths=effective_deny_paths or None,
+                daemon_socket_path=ro_socket_path_for_user(user_id),
+                extra_env=extra_env,
+            )
             isolated_runtime.start()
             runtime = isolated_runtime
         else:
-            start_kwargs: dict[str, Any] = {
-                "workspace_dir": workspace_root,
-                "session_dir": session_dir,
-                "model": model,
-            }
-            if _supports_kwarg(start_pi_runtime, "thinking_level"):
-                start_kwargs["thinking_level"] = ask_thinking_level
-            runtime = start_pi_runtime(**start_kwargs)
+            runtime = start_pi_runtime(
+                workspace_dir=workspace_root,
+                session_dir=session_dir,
+                model=model,
+                thinking_level=ask_thinking_level,
+            )
 
         active_runtime = runtime
         if on_runtime_ready is not None:
@@ -613,16 +587,15 @@ def pi_ask(
             "on_event": _on_raw_event,
             "new_session": not reuse_existing_session,
             "session_name": f"syke:thread:{context_id}" if context_id else f"syke:ask:{run_id}",
+            "thinking_level": ask_thinking_level,
         }
-        if reuse_existing_session and _supports_kwarg(runtime.prompt, "session_file"):
+        if reuse_existing_session:
             prompt_kwargs["session_file"] = session_file
-        if cancel_event is not None and _supports_kwarg(runtime.prompt, "cancel_event"):
+        if cancel_event is not None:
             prompt_kwargs["cancel_event"] = cancel_event
-        if _supports_kwarg(runtime.prompt, "thinking_level"):
-            prompt_kwargs["thinking_level"] = ask_thinking_level
-        if use_pool and _supports_kwarg(runtime.prompt, "restore_thinking"):
+        if use_pool:
             prompt_kwargs["restore_thinking"] = False
-        if turn_context_payload is not None and _supports_kwarg(runtime.prompt, "turn_context"):
+        if turn_context_payload is not None:
             prompt_kwargs["turn_context"] = turn_context_payload
         result = runtime.prompt(prompt, **prompt_kwargs)
         if pool_lease is not None and result.session_file:
@@ -669,10 +642,7 @@ def pi_ask(
             try:
                 set_turn_context_fn = getattr(active_runtime, "set_turn_context", None)
                 if callable(set_turn_context_fn):
-                    if _supports_kwarg(set_turn_context_fn, "reset"):
-                        set_turn_context_fn({}, reset=True, timeout=2.0)
-                    else:
-                        set_turn_context_fn({"ipcToken": None}, timeout=2.0)
+                    set_turn_context_fn({}, reset=True, timeout=2.0)
             except Exception:
                 pass
         if per_turn_ipc_token is not None:

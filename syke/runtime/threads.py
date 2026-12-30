@@ -661,38 +661,6 @@ class ThreadManager:
         ).fetchone()
         return updated if updated is not None else row
 
-    def bump_message_to_latest_seq(self, thread_id: str, msg_id: str) -> dict[str, Any] | None:
-        """Move ``msg_id`` to ``MAX(seq) + 1`` when newer messages were appended mid-turn."""
-        now = time.time()
-        with self._db_lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT * FROM messages WHERE id = ? AND thread_id = ?",
-                    (msg_id, thread_id),
-                ).fetchone()
-                if row is None:
-                    return None
-                max_row = conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages WHERE thread_id = ?",
-                    (thread_id,),
-                ).fetchone()
-                max_seq = int(max_row["max_seq"]) if max_row is not None else 0
-                if max_seq > int(row["seq"]):
-                    conn.execute(
-                        "UPDATE messages SET seq = ?, updated_at = ? "
-                        "WHERE id = ? AND thread_id = ?",
-                        (max_seq + 1, now, msg_id, thread_id),
-                    )
-                    conn.commit()
-                    row = conn.execute(
-                        "SELECT * FROM messages WHERE id = ? AND thread_id = ?",
-                        (msg_id, thread_id),
-                    ).fetchone()
-            finally:
-                conn.close()
-        return self._format_message_row(row) if row is not None else None
-
     def update_message(
         self,
         msg_id: str,

@@ -11,8 +11,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -462,17 +460,3 @@ def stop_runtime_pools() -> None:
         _pools = None
     if pools is not None:
         pools.stop_all()
-
-
-@contextmanager
-def checkout_pool_runtime(
-    pool_name: str,
-    **kwargs: Any,
-) -> Iterator[RuntimeLease]:
-    pools = get_runtime_pools()
-    pool = getattr(pools, pool_name)
-    lease = pool.acquire(**kwargs)
-    try:
-        yield lease
-    finally:
-        lease.release(discard=not lease.runtime.is_alive)

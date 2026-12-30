@@ -214,10 +214,6 @@ class ScopedIpcRegistry:
         with self._lock:
             self._tokens.clear()
 
-    def active_count(self) -> int:
-        with self._lock:
-            return len(self._tokens)
-
 
 _ACTIVE_SCOPED_LOCK = threading.Lock()
 _ACTIVE_SCOPED_REGISTRIES: dict[str, tuple[ScopedIpcRegistry, Path]] = {}

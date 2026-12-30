@@ -11,7 +11,6 @@ from dataclasses import dataclass
 
 from syke.llm.pi_client import get_pi_provider_catalog
 from syke.pi_state import (
-    build_pi_agent_env,
     get_credential,
     get_default_model,
     get_default_provider,
@@ -53,12 +52,6 @@ def resolve_provider(cli_provider: str | None = None) -> ProviderSelection:
         valid = ", ".join(sorted(catalog))
         raise ValueError(f"Unknown provider {provider_id!r}. Valid providers: {valid}")
     return ProviderSelection(id=provider_id)
-
-
-def build_pi_runtime_env(provider: ProviderSelection | None = None) -> dict[str, str]:
-    """Build env vars for the Pi subprocess."""
-    _ = provider or resolve_provider()
-    return build_pi_agent_env()
 
 
 def _has_api_key_credential(provider_id: str) -> bool:

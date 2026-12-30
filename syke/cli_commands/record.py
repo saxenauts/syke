@@ -159,7 +159,7 @@ def _share_note_to_peers(user_id: str, text: str, topic: str) -> int:
         msg_type="peer/note",
         payload={
             "topic": topic or "record",
-            "summary": text.strip()[:2000],
+            "summary": text.strip()[:16000],
             "origin_device": dev.pubkey_hex,
             "no_rebroadcast": True,
         },
