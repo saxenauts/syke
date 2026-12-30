@@ -1638,7 +1638,12 @@ export function mergeRemoteThreadSync(
       (m) => m && m.role !== "divider" && m.threadId === bucket.threadId
     );
     if (bucket.threadId !== incomingThreadId) {
-      if (syncPayload.latest_thread_id && !currentThreadHasTurns && currentMsgs.length === 0) {
+      if (
+        syncPayload.latest_thread_id &&
+        !currentThreadHasTurns &&
+        currentMsgs.length === 0 &&
+        !bucket.selectedRemoteThreadId
+      ) {
         bucket.threadId = incomingThreadId;
         if (tKey === "auto") {
           bucket.stickyPeerPubkey = peerLc;

@@ -76,6 +76,7 @@ const pagesDrawerBtn = document.getElementById("pagesDrawerBtn");
 const pagesCountChip = document.getElementById("pagesCountChip");
 const askDrawerBtn = document.getElementById("askDrawerBtn");
 const askLiveDot = document.getElementById("askLiveDot");
+const sharePageBtn = document.getElementById("sharePageBtn");
 const removePageBtn = document.getElementById("removePageBtn");
 const pwaReloadBtn = document.getElementById("pwaReloadBtn");
 const themeToggleBtn = document.getElementById("themeToggleBtn");
@@ -222,6 +223,7 @@ let updateCheckInFlight = false;
 let qrStream = null;
 let qrScanTimer = null;
 let lastHiddenAtMs = 0;
+let swMessageListenerBound = false;
 
 const ACK_TIMEOUT_MS = 10_000;
 const WORKING_TIMEOUT_MS = 180_000;
@@ -358,16 +360,49 @@ if (askThemeToggleBtn) askThemeToggleBtn.addEventListener("click", toggleTheme);
 
 function parseHashParams(rawHash, rawSearch = window.location.search) {
   const clean = (rawHash || "").replace(/^#\/?/, "");
-  const hParams = new URLSearchParams(clean);
+  const qIdx = clean.indexOf("?");
+  const routePart = (qIdx >= 0 ? clean.slice(0, qIdx) : clean).trim().toLowerCase();
+  const paramStr = qIdx >= 0 ? clean.slice(qIdx + 1) : clean;
+  const hParams = new URLSearchParams(paramStr);
   const qParams = new URLSearchParams(rawSearch || "");
+  const isAskRoute = routePart === "ask";
   return {
     raw: clean,
+    route: routePart,
+    ask: isAskRoute,
+    q: isAskRoute ? (hParams.get("q") || "").trim() : "",
+    title: isAskRoute ? (hParams.get("title") || "").trim() : "",
+    url: isAskRoute ? (hParams.get("url") || "").trim() : "",
+    thread: isAskRoute ? (hParams.get("thread") || "").trim() : "",
+    peer: isAskRoute ? (hParams.get("peer") || "").trim().toLowerCase() : "",
     b: (hParams.get("b") || "").trim().toLowerCase(),
     r: (hParams.get("r") || "").trim(),
     k: (hParams.get("k") || "").trim(),
     pair: (hParams.get("pair") || qParams.get("p") || qParams.get("pair") || "").trim(),
     page: (hParams.get("page") || qParams.get("page") || "").trim(),
   };
+}
+
+function formatSharedAskPrefill({ q = "", title = "", url = "" } = {}) {
+  const cleanQ = String(q || "").trim();
+  const cleanTitle = String(title || "").trim();
+  const cleanUrl = String(url || "").trim();
+  const meta = [];
+  if (cleanTitle && (!cleanQ || !cleanQ.includes(cleanTitle))) {
+    meta.push(cleanTitle);
+  }
+  if (cleanUrl && (!cleanQ || !cleanQ.includes(cleanUrl))) {
+    meta.push(cleanUrl);
+  }
+  let out = "";
+  if (cleanQ && meta.length) {
+    out = `${cleanQ}\n\n${meta.join("\n")}`;
+  } else if (cleanQ) {
+    out = cleanQ;
+  } else {
+    out = meta.join("\n");
+  }
+  return out.slice(0, 8000);
 }
 
 function b64urlToBytes(str) {
@@ -450,6 +485,64 @@ async function copyTextWithFeedback(text, btn, idleLabel, doneLabel = "Copied") 
     window.prompt("Copy this text:", text);
     return false;
   }
+}
+
+async function shareOrCopy({
+  title = "",
+  text = "",
+  url = "",
+  btn = null,
+  idleLabel = "Share",
+  copiedLabel = "Copied",
+} = {}) {
+  const sharePayload = {};
+  if (title) sharePayload.title = title;
+  if (text) sharePayload.text = text;
+  if (url) sharePayload.url = url;
+  const fallbackText = url || text;
+  if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    try {
+      await navigator.share(sharePayload);
+      return "shared";
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return "aborted";
+      }
+    }
+  }
+  if (fallbackText) {
+    await copyTextWithFeedback(fallbackText, btn, idleLabel, copiedLabel);
+    return "copied";
+  }
+  return "noop";
+}
+
+function buildIsolatedPageShareUrl(card) {
+  if (!card || typeof card !== "object") return "";
+  const sha = String(card.sha256 || "").trim().toLowerCase();
+  const key = String(card.key_b64url || "").trim();
+  const rawRelay = String(card.relay_url || "").trim();
+  if (!HEX64_RE.test(sha) || !key || !rawRelay) return "";
+  let relayParam = rawRelay;
+  try {
+    const normalized = normalizeRelayUrl(rawRelay);
+    const u = new URL(normalized);
+    relayParam =
+      u.protocol === "https:" && (!u.pathname || u.pathname === "/") ? u.host : normalized;
+  } catch {
+    return "";
+  }
+  return `${window.location.origin}${window.location.pathname}#b=${encodeURIComponent(sha)}&r=${encodeURIComponent(relayParam)}&k=${encodeURIComponent(key)}`;
+}
+
+function canShareActivePage() {
+  return Boolean(
+    appMode === "paired" &&
+      activeCard &&
+      HEX64_RE.test(String(activeCard.sha256 || "").trim()) &&
+      String(activeCard.relay_url || "").trim() &&
+      String(activeCard.key_b64url || "").trim()
+  );
 }
 
 async function gunzipToString(bytes) {
@@ -714,8 +807,12 @@ function renderSafeMarkdown(container, rawText) {
 // --- Mode & Surface Helpers ---
 
 function updateRemovePageBtnVisibility() {
-  if (!removePageBtn) return;
-  removePageBtn.hidden = !(appMode === "paired" && Boolean(activeCard));
+  if (removePageBtn) {
+    removePageBtn.hidden = !(appMode === "paired" && Boolean(activeCard));
+  }
+  if (sharePageBtn) {
+    sharePageBtn.hidden = !canShareActivePage();
+  }
 }
 
 function setAppMode(mode) {
@@ -1006,7 +1103,7 @@ function togglePagesDrawer(forceOpen = null) {
   }
 }
 
-function toggleAskDrawer(forceOpen = null) {
+function toggleAskDrawer(forceOpen = null, { skipSync = false } = {}) {
   if (appMode !== "paired") return;
   const open = forceOpen !== null ? forceOpen : !askDrawer.classList.contains("open");
   closeAllOverlays();
@@ -1020,7 +1117,9 @@ function toggleAskDrawer(forceOpen = null) {
     renderAskContextChip();
     renderAskThread({ forceScrollBottom: true });
     probeAllPeers();
-    requestThreadSyncForActiveTarget({ force: true });
+    if (!skipSync) {
+      requestThreadSyncForActiveTarget({ force: true });
+    }
     if (!isMobileViewport()) askInput.focus();
   }
 }
@@ -1268,6 +1367,26 @@ async function removeSavedPage(pageId) {
     await sendPageDelete(activeSocket, pairedState, cid, sha);
   }
   return true;
+}
+
+if (sharePageBtn) {
+  sharePageBtn.addEventListener("click", async () => {
+    if (!canShareActivePage()) return;
+    const shareUrl = buildIsolatedPageShareUrl(activeCard);
+    if (!shareUrl) return;
+    const title = String(activeCard.title || "Syke page").trim() || "Syke page";
+    const confirmed = window.confirm(
+      `Share an isolated encrypted link to "${title}"?\n\nAnyone with this link can read ONLY this encrypted page — zero access to your machines, database, or other pages.`
+    );
+    if (!confirmed) return;
+    await shareOrCopy({
+      title,
+      url: shareUrl,
+      btn: sharePageBtn,
+      idleLabel: "Share",
+      copiedLabel: "Link copied",
+    });
+  });
 }
 
 if (removePageBtn) {
@@ -2894,6 +3013,21 @@ function renderAskThread({ forceScrollBottom = false } = {}) {
         stopBtn.addEventListener("click", () => cancelRemoteAsk(item.id));
         actions.appendChild(stopBtn);
       } else if (item.status === "done" && item.text) {
+        const shareBtn = document.createElement("button");
+        shareBtn.type = "button";
+        shareBtn.className = "btn btn-ghost btn-compact";
+        shareBtn.textContent = "Share";
+        shareBtn.setAttribute("aria-label", "Share reply");
+        shareBtn.addEventListener("click", () =>
+          shareOrCopy({
+            text: item.text,
+            btn: shareBtn,
+            idleLabel: "Share",
+            copiedLabel: "Copied",
+          })
+        );
+        actions.appendChild(shareBtn);
+
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
         copyBtn.className = "btn btn-ghost btn-compact";
@@ -3699,7 +3833,10 @@ function handleSelfRevokedIfNeeded(device, mySession) {
   return true;
 }
 
-async function activatePairedViewer(device, { requestedPageId = null, mySession = sessionGen } = {}) {
+async function activatePairedViewer(
+  device,
+  { requestedPageId = null, initialAskDeepLink = null, mySession = sessionGen } = {}
+) {
   pairedDevice = device;
   setAppMode("paired");
   initPairedPushNotifications(device).catch(() => {});
@@ -3776,7 +3913,10 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
   }
 
   if (initialCard) {
-    openSavedPageCard(initialCard, { updateHash: !requestedPageId, closeDrawer: false });
+    openSavedPageCard(initialCard, {
+      updateHash: !requestedPageId && !initialAskDeepLink,
+      closeDrawer: false,
+    });
   } else if (!requestedPageId) {
     setHeaderPageInfo("Saved pages", `${device.deviceName}`);
     hideAllCardSubBoxes();
@@ -4384,6 +4524,9 @@ async function activatePairedViewer(device, { requestedPageId = null, mySession 
     }
   };
   reconnectPairedFn = connectAndSubscribe;
+  if (initialAskDeepLink) {
+    await applyAskDeepLink(initialAskDeepLink);
+  }
   await connectAndSubscribe();
 }
 
@@ -4445,6 +4588,91 @@ function updatePushNotifyButton(label, { disabled = false, hidden = false } = {}
   pushNotifyBtn.textContent = label;
 }
 
+async function openPushNotificationTarget(payload) {
+  if (!payload || typeof payload !== "object" || appMode !== "paired") {
+    return { handled: false, kind: "none", threadId: "" };
+  }
+  const rawUrl = String(payload.url || "").trim();
+  const hashIdx = rawUrl.indexOf("#");
+  const parsedUrl = hashIdx >= 0 ? parseHashParams(rawUrl.slice(hashIdx)) : null;
+
+  // Page card notifications open the saved page directly instead of the Ask drawer.
+  if (parsedUrl && parsedUrl.page) {
+    openPageByIdFromChat(parsedUrl.page);
+    return { handled: true, kind: "page", threadId: "" };
+  }
+
+  const senderPk = String(payload.senderPubkey || (parsedUrl && parsedUrl.peer) || "")
+    .trim()
+    .toLowerCase();
+  const targetThreadId = String(payload.threadId || (parsedUrl && parsedUrl.thread) || "").trim();
+
+  let switchedPeer = false;
+  if (senderPk && !revokedPubkeys.has(senderPk)) {
+    const peers = getAskablePeers();
+    if (peers.some((p) => p.pubkey === senderPk)) {
+      selectedPeerKey = senderPk;
+      askThreadsState.activeKey = threadKeyForPeer(senderPk);
+      getOrCreateThread(askThreadsState.activeKey);
+      switchedPeer = true;
+    } else if (peers.length === 1) {
+      selectedPeerKey = peers[0].pubkey;
+      askThreadsState.activeKey = threadKeyForPeer(peers[0].pubkey);
+      getOrCreateThread(askThreadsState.activeKey);
+      switchedPeer = true;
+    }
+  }
+  if (!switchedPeer && targetThreadId) {
+    const matchedKey = findThreadKeyByContextId(targetThreadId);
+    if (matchedKey) {
+      selectedPeerKey = matchedKey.startsWith("peer:") ? matchedKey.slice(5) : "auto";
+      askThreadsState.activeKey = matchedKey;
+      switchedPeer = true;
+    }
+  }
+
+  if (targetThreadId) {
+    toggleAskDrawer(true, { skipSync: true });
+    await selectRemoteThread(targetThreadId);
+  } else {
+    if (switchedPeer) {
+      await saveAskThreads(askThreadsState);
+    }
+    toggleAskDrawer(true);
+  }
+  return { handled: true, kind: "thread", threadId: targetThreadId };
+}
+
+async function applyAskDeepLink(parsed) {
+  if (appMode !== "paired" || !parsed || !parsed.ask) return false;
+  const prefill = formatSharedAskPrefill({
+    q: parsed.q,
+    title: parsed.title,
+    url: parsed.url,
+  });
+  const hasThreadTarget = Boolean(parsed.thread || parsed.peer);
+  if (hasThreadTarget) {
+    await openPushNotificationTarget({
+      threadId: parsed.thread,
+      senderPubkey: parsed.peer,
+    });
+  } else {
+    toggleAskDrawer(true);
+  }
+  if (prefill && askInput) {
+    // Prefill ONLY — NEVER auto-send so untrusted links cannot trigger actions (CSRF/injection wall).
+    askInput.value = prefill;
+    askInput.dispatchEvent(new Event("input"));
+    try {
+      askInput.focus();
+    } catch {}
+  }
+  if (String(parsed.raw || "").includes("?")) {
+    replaceHashSilently("#/ask");
+  }
+  return true;
+}
+
 async function initPairedPushNotifications(paired) {
   if (!pushNotifyBtn || !paired || !paired.relayHttp || !paired.skHex) return;
   if (!pushSupportedInBrowser()) {
@@ -4465,28 +4693,25 @@ async function initPairedPushNotifications(paired) {
       scope: "./",
       type: "module",
     });
-    navigator.serviceWorker.addEventListener("message", (evt) => {
-      const payload = evt && evt.data;
-      const msgType = payload && payload.type;
-      if (msgType === "syke_push_wakeup" || msgType === "syke_push_open") {
-        if (msgType === "syke_push_open") {
-          if (payload.senderPubkey) {
-            const targetKey = threadKeyForPeer(payload.senderPubkey);
-            if (askThreadsState && askThreadsState.threads && askThreadsState.threads[targetKey]) {
-              askThreadsState.activeKey = targetKey;
-            }
+    if (!swMessageListenerBound) {
+      swMessageListenerBound = true;
+      navigator.serviceWorker.addEventListener("message", async (evt) => {
+        const payload = evt && evt.data;
+        const msgType = payload && payload.type;
+        if (msgType === "syke_push_wakeup" || msgType === "syke_push_open") {
+          let navResult = { handled: false, kind: "none", threadId: "" };
+          if (msgType === "syke_push_open") {
+            navResult = await openPushNotificationTarget(payload);
           }
-          if (typeof openAskDrawer === "function") {
-            openAskDrawer();
+          if (appMode === "paired" && reconnectPairedFn && navResult.kind !== "page") {
+            const syncTid = navResult.threadId || "";
+            Promise.resolve(reconnectPairedFn({ forceReconnect: false }))
+              .then(() => requestThreadSyncForActiveTarget({ force: true, threadId: syncTid }))
+              .catch(() => {});
           }
         }
-        if (appMode === "paired" && reconnectPairedFn) {
-          Promise.resolve(reconnectPairedFn({ forceReconnect: false }))
-            .then(() => requestThreadSyncForActiveTarget({ force: true }))
-            .catch(() => {});
-        }
-      }
-    });
+      });
+    }
     const existingSub = await pushRegistration.pushManager.getSubscription();
     pushSubscribed = Boolean(existingSub);
     updatePushNotifyButton(pushSubscribed ? "Alerts: On" : "Alerts: Off", {
@@ -4960,6 +5185,11 @@ window.addEventListener("hashchange", () => {
     }
     return;
   }
+  // Fast in-session Ask deep-link (`#/ask?q=...&title=...&url=...` or push target) when paired
+  if (appMode === "paired" && parsed.ask && !parsed.b && !parsed.k && !parsed.pair) {
+    applyAskDeepLink(parsed);
+    return;
+  }
   // Mode transition (e.g., opening #b=..., #pair=..., or #page=... in same tab): clean teardown + reboot
   teardownSession();
   boot();
@@ -5249,10 +5479,16 @@ async function boot() {
           replaceHashSilently(
             parsed.page
               ? `${window.location.pathname}#page=${encodeURIComponent(parsed.page)}`
-              : `${window.location.pathname}#/pages`
+              : parsed.ask
+                ? `${window.location.pathname}#/${parsed.raw}`
+                : `${window.location.pathname}#/pages`
           );
         }
-        await activatePairedViewer(existing, { requestedPageId: parsed.page || null, mySession });
+        await activatePairedViewer(existing, {
+          requestedPageId: parsed.page || null,
+          initialAskDeepLink: parsed.ask ? parsed : null,
+          mySession,
+        });
         return;
       }
     }

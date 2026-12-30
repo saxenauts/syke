@@ -41,6 +41,74 @@ PROVIDER_ERROR_RETRY_PROMPT = (
     "Continue from where you left off."
 )
 MIN_RETRY_SECONDS = 5.0
+RATE_LIMIT_BACKOFF_SECONDS: tuple[float, ...] = (2.0, 6.0)
+MAX_RATE_LIMIT_RETRY_WAIT_SECONDS = 65.0
+
+_STATUS_CODE_RE = re.compile(r"(?:^|[\s:(\[=,/-])(?:http\s*)?(401|402|429)\b(?!\.\d)", re.I)
+_BILLING_PHRASES = (
+    "payment required",
+    "credits are depleted",
+    "prepayment credits",
+    "insufficient_quota",
+    "insufficient balance",
+    "credit balance",
+)
+_AUTH_PHRASES = (
+    "invalid_api_key",
+    "api_key_invalid",
+    "unauthorized",
+    "authentication_error",
+    "token expired",
+    "invalid_grant",
+)
+_RATE_LIMIT_PHRASES = (
+    "too many requests",
+    "rate_limit",
+    "rate limit",
+    "resource_exhausted",
+    "retry-after",
+    "please retry in",
+)
+_RETRY_SECONDS_RE = re.compile(
+    r"(?:retry(?:\s+in|\s+after|[-_ ]after|delay)[\"']?\s*[:=\s]?\s*[\"']?)"
+    r"(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)?\b",
+    re.I,
+)
+
+
+def classify_provider_error(error: str | None) -> str:
+    """Classify provider error as billing, auth, rate_limit, or empty string."""
+    raw = str(error or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    codes = {m.group(1) for m in _STATUS_CODE_RE.finditer(raw)}
+    if "402" in codes or any(p in low for p in _BILLING_PHRASES):
+        return "billing"
+    if "401" in codes or any(p in low for p in _AUTH_PHRASES):
+        return "auth"
+    if "429" in codes or any(p in low for p in _RATE_LIMIT_PHRASES):
+        return "rate_limit"
+    return ""
+
+
+def is_fatal_provider_error(error: str | None) -> bool:
+    return classify_provider_error(error) in {"billing", "auth"}
+
+
+def parse_retry_after_seconds(error: str | None) -> float | None:
+    """Extract a retry delay hint in seconds (e.g. 'Please retry in 59.5s', 'retry-after: 12')."""
+    match = _RETRY_SECONDS_RE.search(str(error or ""))
+    if not match:
+        return None
+    val = float(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    if unit.startswith("ms") or unit.startswith("millisecond"):
+        val /= 1000.0
+    elif unit.startswith("m"):
+        val *= 60.0
+    return val if val > 0.0 else None
+
 
 # Public API of the Pi runtime package. Callers import installation, catalog,
 # and RPC names from pi_client; the implementations live in the sibling
@@ -1080,6 +1148,45 @@ class PiRuntime:
             remaining = None if timeout is None else timeout - (time.time() - start)
             if not failed_call or (remaining is not None and remaining < MIN_RETRY_SECONDS):
                 break
+            error_category = classify_provider_error(failed_call)
+            if error_category in {"billing", "auth"}:
+                logger.warning(
+                    "Pi model call failed with non-retryable %s error (%s); stopping without retry",
+                    error_category,
+                    failed_call[:200],
+                )
+                break
+            retry_after = parse_retry_after_seconds(failed_call)
+            wait_seconds = 0.0
+            if retry_after is not None:
+                wait_seconds = min(retry_after, MAX_RATE_LIMIT_RETRY_WAIT_SECONDS)
+            elif error_category == "rate_limit":
+                wait_seconds = RATE_LIMIT_BACKOFF_SECONDS[
+                    min(retries, len(RATE_LIMIT_BACKOFF_SECONDS) - 1)
+                ]
+            if wait_seconds > 0.0:
+                if remaining is not None:
+                    # Preserve MIN_RETRY_SECONDS (+ small margin) so the retry itself can run.
+                    max_wait = max(0.0, remaining - MIN_RETRY_SECONDS - 0.5)
+                    wait_seconds = min(wait_seconds, max_wait)
+                if wait_seconds > 0.0:
+                    logger.warning(
+                        "Pi model call hit rate limit (%s); waiting %.2fs before retry %d/%d",
+                        failed_call[:200],
+                        wait_seconds,
+                        retries + 1,
+                        PROVIDER_ERROR_RETRIES,
+                    )
+                    if cancel_event is not None:
+                        if cancel_event.wait(timeout=wait_seconds):
+                            break
+                    else:
+                        time.sleep(wait_seconds)
+                if is_canceled():
+                    break
+                remaining = None if timeout is None else timeout - (time.time() - start)
+                if remaining is not None and remaining < MIN_RETRY_SECONDS:
+                    break
             retries += 1
             logger.warning(
                 "Pi model call failed at the provider (%s); retry %d/%d",

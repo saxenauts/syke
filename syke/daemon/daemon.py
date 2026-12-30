@@ -285,6 +285,13 @@ class SykeDaemon:
         synthesis_result = self._synthesize(db)
         self._distribute(db, synthesis_result)
         if synthesis_result.get("status") == "completed":
+            try:
+                from syke.config import user_control_dir
+                from syke.runtime.budget import clear_provider_outage_alerts
+
+                clear_provider_outage_alerts(user_control_dir(self.user_id))
+            except Exception:
+                logger.debug("Clearing provider outage alerts skipped", exc_info=True)
             from syke.onboarding import mark_first_synthesis_complete
 
             mark_first_synthesis_complete(self.user_id)
@@ -321,6 +328,22 @@ class SykeDaemon:
             except Exception as exc:
                 logger.debug("Post-synthesis wake outbox skipped: %s", exc, extra={"tag": "SYNTH"})
         else:
+            if synthesis_result.get("status") in {"failed", "blocked"}:
+                try:
+                    from syke.config import user_control_dir
+                    from syke.runtime.budget import maybe_emit_provider_outage_alert
+
+                    maybe_emit_provider_outage_alert(
+                        error=str(synthesis_result.get("error") or ""),
+                        control_dir=user_control_dir(self.user_id),
+                        machine_name=_resolve_machine_name(),
+                        provider=str(synthesis_result.get("provider") or "") or None,
+                        model=str(synthesis_result.get("model") or "") or None,
+                        thread_manager=self._ensure_thread_manager(),
+                        push_thread_fn=self._push_thread_sync_to_remotes,
+                    )
+                except Exception:
+                    logger.debug("Provider outage alert notification skipped", exc_info=True)
             try:
                 from syke.config import user_workspace_dir
                 from syke.runtime.wake_outbox import clear_uncommitted_wake_outbox

@@ -18,6 +18,7 @@ from syke import config as syke_config
 from syke.time import resolve_user_tz
 
 _BUDGET_ALERTS_FILENAME = "budget-alerts.json"
+_PROVIDER_ALERT_PREFIX = "provider|"
 
 
 def _parse_iso_utc(raw: object) -> datetime | None:
@@ -266,39 +267,22 @@ def _save_sent_alerts(control_dir: Path, data: dict[str, str]) -> None:
         raise
 
 
-def maybe_emit_budget_alert(
+def _post_wake_alert(
     *,
-    status: dict[str, Any],
+    dedupe_key: str,
+    body: str,
+    status_message: str,
+    worker_meta: dict[str, Any],
     control_dir: Path,
     machine_name: str,
     thread_manager: Any | None = None,
     push_thread_fn: Any | None = None,
-) -> str | None:
-    """Emit a single factual alert when the host actually pauses runs at 100% cap.
-
-    Pre-cap pacing (warning early or proposing longer daemon intervals) is left to
-    Syke's own judgment via live spend telemetry in self_view.py, not hardcoded rules.
-    """
-    if not status.get("enabled") or not status.get("exceeded"):
-        return None
-    level = "100pct"
-
-    dedupe_key = (
-        f"{status.get('month')}|{status.get('window_start')}|{status.get('cap_usd')}|{level}"
-    )
+    home: Path | None = None,
+) -> bool:
+    """Post a single deduped host alert into ``Syke updates`` and wake paired phones."""
     sent = _load_sent_alerts(control_dir)
     if dedupe_key in sent:
-        return None
-
-    spent = float(status.get("spent_usd") or 0.0)
-    cap = float(status.get("cap_usd") or 0.0)
-    breakdown = _provider_breakdown_text(status.get("by_provider") or {})
-
-    body = (
-        f"Monthly spend cap reached on {machine_name}: ${spent:.2f} / ${cap:.2f} across all "
-        f"providers ({breakdown}). Background wakes and new asks are paused until next month "
-        f"or until you raise budget.monthly_usd."
-    )
+        return False
 
     if thread_manager is not None:
         from syke.runtime.wake_outbox import (
@@ -314,21 +298,34 @@ def maybe_emit_budget_alert(
         )
         record_sub = getattr(thread_manager, "record_remote_subscriber", None)
         if callable(record_sub):
-            for pk in _own_device_peer_pubkeys():
+            for pk in _own_device_peer_pubkeys(home=home):
                 try:
                     record_sub(WAKE_UPDATES_THREAD_ID, pk)
                 except Exception:
                     pass
-        thread_manager.append_message(
+        msg = thread_manager.append_message(
             WAKE_UPDATES_THREAD_ID,
             role="assistant",
             text=body,
             status="completed",
-            status_message="Monthly spend alert",
+            status_message=status_message,
             origin_device=machine_name,
             target_machine=machine_name,
-            worker_meta={"source": "budget_alert", "level": level},
+            worker_meta=worker_meta,
         )
+        event_bus = getattr(thread_manager, "event_bus", None)
+        if event_bus is not None:
+            try:
+                event_bus.publish(
+                    "thread_updated",
+                    {
+                        "thread_id": WAKE_UPDATES_THREAD_ID,
+                        "thread": thread_manager.get_thread(WAKE_UPDATES_THREAD_ID),
+                        "assistant_message": msg,
+                    },
+                )
+            except Exception:
+                pass
         if callable(push_thread_fn):
             try:
                 push_thread_fn(WAKE_UPDATES_THREAD_ID, include_threads_list=True, notify=True)
@@ -336,9 +333,103 @@ def maybe_emit_budget_alert(
                 push_thread_fn(WAKE_UPDATES_THREAD_ID)
 
     sent[dedupe_key] = datetime.now(UTC).isoformat()
-    # Keep ledger bounded to recent entries.
     if len(sent) > 64:
         for old_key in sorted(sent, key=lambda k: sent[k])[:-64]:
             sent.pop(old_key, None)
     _save_sent_alerts(control_dir, sent)
-    return level
+    return True
+
+
+def maybe_emit_budget_alert(
+    *,
+    status: dict[str, Any],
+    control_dir: Path,
+    machine_name: str,
+    thread_manager: Any | None = None,
+    push_thread_fn: Any | None = None,
+) -> str | None:
+    """Emit a single factual alert when the host actually pauses runs at 100% cap."""
+    if not status.get("enabled") or not status.get("exceeded"):
+        return None
+    level = "100pct"
+    spent = float(status.get("spent_usd") or 0.0)
+    cap = float(status.get("cap_usd") or 0.0)
+    breakdown = _provider_breakdown_text(status.get("by_provider") or {})
+    posted = _post_wake_alert(
+        dedupe_key=f"{status.get('month')}|{status.get('window_start')}|{status.get('cap_usd')}|{level}",
+        body=(
+            f"Monthly spend cap reached on {machine_name}: ${spent:.2f} / ${cap:.2f} across all "
+            f"providers ({breakdown}). Background wakes and new asks are paused until next month "
+            f"or until you raise budget.monthly_usd."
+        ),
+        status_message="Monthly spend alert",
+        worker_meta={"source": "budget_alert", "level": level},
+        control_dir=control_dir,
+        machine_name=machine_name,
+        thread_manager=thread_manager,
+        push_thread_fn=push_thread_fn,
+    )
+    return level if posted else None
+
+
+def clear_provider_outage_alerts(control_dir: Path) -> bool:
+    """Clear deduped provider billing/auth outage entries after a clean wake."""
+    sent = _load_sent_alerts(control_dir)
+    kept = {k: v for k, v in sent.items() if not k.startswith(_PROVIDER_ALERT_PREFIX)}
+    if len(kept) == len(sent):
+        return False
+    _save_sent_alerts(control_dir, kept)
+    return True
+
+
+def maybe_emit_provider_outage_alert(
+    *,
+    error: str | None,
+    control_dir: Path,
+    machine_name: str,
+    provider: str | None = None,
+    model: str | None = None,
+    thread_manager: Any | None = None,
+    push_thread_fn: Any | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """Emit ONE deduped alert when synthesis fails with a fatal billing/auth error."""
+    from syke.llm.pi_client import classify_provider_error
+
+    category = classify_provider_error(error)
+    if category not in {"billing", "auth"}:
+        return None
+
+    norm_provider = str(provider or "").strip().lower() or "default"
+    label = (
+        f"{norm_provider}/{model}"
+        if norm_provider != "default" and model
+        else (norm_provider if norm_provider != "default" else str(model or ""))
+    )
+    clean_error = " ".join(str(error or "").split()).strip()[:220]
+    target_desc = f" ({label})" if label else ""
+    kind_desc = "billing/credits" if category == "billing" else "authentication"
+    action = (
+        "Top up credits or switch provider/model"
+        if category == "billing"
+        else "Refresh credentials or update your API key"
+    )
+    posted = _post_wake_alert(
+        dedupe_key=f"{_PROVIDER_ALERT_PREFIX}{category}|{norm_provider}",
+        body=(
+            f"Syke wakes failing on {machine_name}: provider {kind_desc} error"
+            f"{target_desc} — {clean_error}. {action}; wakes will recover automatically."
+        ),
+        status_message=f"Provider {category} alert",
+        worker_meta={
+            "source": "provider_outage_alert",
+            "category": category,
+            "provider": norm_provider,
+        },
+        control_dir=control_dir,
+        machine_name=machine_name,
+        thread_manager=thread_manager,
+        push_thread_fn=push_thread_fn,
+        home=home,
+    )
+    return category if posted else None

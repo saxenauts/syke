@@ -41,6 +41,7 @@ build/
 
 # Local workspace & tool state
 experiments/
+graphify-out/
 .worktrees/
 .vercel/
 .mcp.json

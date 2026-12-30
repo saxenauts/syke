@@ -10,7 +10,33 @@ const DB_NAME = "syke_device_v1";
 const STORE_NAME = "kv";
 const NOTIFIED_IDS_KEY = "sw_notified_env_ids";
 const MAX_NOTIFIED_IDS = 64;
-const FETCH_DEADLINE_MS = 4200;
+const FETCH_DEADLINE_MS = 8000;
+const PUSH_FETCH_LIMIT = 200;
+const PUSH_LOOKBACK_SECONDS = 3 * 86400;
+
+export function buildPushReqFilter(devicePubkey, nowSec = Math.floor(Date.now() / 1000)) {
+  const safeNow = Math.floor(Number(nowSec || 0));
+  return {
+    kinds: [1059],
+    "#p": [String(devicePubkey || "").trim().toLowerCase()],
+    since: Math.max(0, safeNow - PUSH_LOOKBACK_SECONDS),
+    limit: PUSH_FETCH_LIMIT,
+  };
+}
+
+export function buildNotificationUrl({ threadId = "", senderPubkey = "", cardId = "" } = {}) {
+  const cleanCard = String(cardId || "").trim();
+  if (cleanCard) {
+    return `./#page=${encodeURIComponent(cleanCard)}`;
+  }
+  const params = new URLSearchParams();
+  const cleanThread = String(threadId || "").trim();
+  const cleanPeer = String(senderPubkey || "").trim().toLowerCase();
+  if (cleanThread) params.set("thread", cleanThread);
+  if (cleanPeer) params.set("peer", cleanPeer);
+  const qs = params.toString();
+  return qs ? `./#/ask?${qs}` : "./#/ask";
+}
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -88,7 +114,7 @@ export function formatDecryptedNotification(env, senderPubkey, rosterDevices = {
       title: `Syke · ${machine}`,
       body: "Long reply ready — tap to read.",
       tag: "syke-update",
-      url: "./#/ask",
+      url: buildNotificationUrl({ senderPubkey: pk }),
       threadId: "",
       senderPubkey: pk,
     };
@@ -102,7 +128,7 @@ export function formatDecryptedNotification(env, senderPubkey, rosterDevices = {
       title: `Syke · ${machine}`,
       body: text || "Reply ready in your chat.",
       tag: threadId || "syke-update",
-      url: "./#/ask",
+      url: buildNotificationUrl({ threadId, senderPubkey: pk }),
       threadId,
       senderPubkey: pk,
     };
@@ -121,7 +147,7 @@ export function formatDecryptedNotification(env, senderPubkey, rosterDevices = {
         title: `Approve on ${machine}`,
         body: cleanSnippet(pendingCard.title, 150),
         tag: pendingCard.id || threadId || "syke-approval",
-        url: "./#/ask",
+        url: buildNotificationUrl({ threadId, senderPubkey: pk }),
         threadId,
         senderPubkey: pk,
       };
@@ -142,7 +168,7 @@ export function formatDecryptedNotification(env, senderPubkey, rosterDevices = {
       title,
       body: text || "New update waiting in your chat.",
       tag: threadId || "syke-update",
-      url: "./#/ask",
+      url: buildNotificationUrl({ threadId, senderPubkey: pk }),
       threadId,
       senderPubkey: pk,
     };
@@ -155,7 +181,7 @@ export function formatDecryptedNotification(env, senderPubkey, rosterDevices = {
       title: `Syke · ${machine}`,
       body: cleanSnippet(payload.title || "New encrypted page ready.", 150),
       tag: cardId ? `syke-page-${cardId}` : "syke-page",
-      url: cardId ? `./#page=${encodeURIComponent(cardId)}` : "./",
+      url: cardId ? buildNotificationUrl({ cardId }) : "./",
       threadId: "",
       senderPubkey: pk,
     };
@@ -171,7 +197,8 @@ function fetchRecentPushEvents(paired) {
       return;
     }
     const collected = [];
-    const subId = `swp_${Date.now().toString(36)}`;
+    let reqAttempt = 0;
+    let subId = "";
     let reqSent = false;
     let settled = false;
     let ws = null;
@@ -184,7 +211,7 @@ function fetchRecentPushEvents(paired) {
       clearTimeout(deadlineTimer);
       try {
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(["CLOSE", subId]));
+          if (subId) ws.send(JSON.stringify(["CLOSE", subId]));
           ws.close();
         }
       } catch {}
@@ -194,14 +221,10 @@ function fetchRecentPushEvents(paired) {
     const sendReq = () => {
       if (reqSent || settled || !ws || ws.readyState !== WebSocket.OPEN) return;
       reqSent = true;
+      reqAttempt += 1;
+      subId = `swp_${Date.now().toString(36)}_${reqAttempt}`;
       try {
-        ws.send(
-          JSON.stringify([
-            "REQ",
-            subId,
-            { kinds: [1059], "#p": [String(paired.devicePubkey).toLowerCase()], limit: 15 },
-          ])
-        );
+        ws.send(JSON.stringify(["REQ", subId, buildPushReqFilter(paired.devicePubkey)]));
       } catch {
         finish();
       }
@@ -244,6 +267,8 @@ function fetchRecentPushEvents(paired) {
             },
             sk
           );
+          // Allow re-sending REQ after NIP-42 AUTH even if an unauthed REQ already fired.
+          reqSent = false;
           ws.send(JSON.stringify(["AUTH", authEvt]));
           if (authTimer) clearTimeout(authTimer);
           authTimer = setTimeout(sendReq, 120);
@@ -252,6 +277,13 @@ function fetchRecentPushEvents(paired) {
         }
       } else if (kind === "OK" && !reqSent) {
         sendReq();
+      } else if (kind === "CLOSED" && msg[1] === subId) {
+        const reason = String(msg[2] || "").toLowerCase();
+        if (reason.includes("auth-required")) {
+          reqSent = false;
+        } else {
+          finish();
+        }
       } else if (kind === "EVENT" && msg[1] === subId && msg[2]) {
         if (hasPushTag(msg[2])) {
           collected.push(msg[2]);
@@ -264,6 +296,36 @@ function fetchRecentPushEvents(paired) {
     ws.onerror = finish;
     ws.onclose = finish;
   });
+}
+
+export function selectNewestPushNotification(
+  events,
+  sk,
+  devices = {},
+  notified = new Set(),
+  unwrapFn = nip59.unwrapEvent
+) {
+  if (!Array.isArray(events) || !events.length) return null;
+  const candidates = [];
+  for (const evt of events) {
+    if (!hasPushTag(evt)) continue;
+    try {
+      const unwrapped = unwrapFn(evt, sk);
+      const env = JSON.parse(unwrapped.content);
+      if (!env || typeof env !== "object") continue;
+      const envId = String(env.id || "");
+      if (envId && notified.has(envId)) continue;
+      const item = formatDecryptedNotification(env, unwrapped.pubkey, devices);
+      if (item) {
+        candidates.push({ sentAt: Number(env.sent_at || 0), item });
+      }
+    } catch {
+      // Ignore undecryptable or malformed events.
+    }
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.sentAt - a.sentAt);
+  return candidates[0].item;
 }
 
 async function resolveDecryptedPushNotification() {
@@ -282,27 +344,8 @@ async function resolveDecryptedPushNotification() {
     const notified = new Set(Array.isArray(notifiedRaw) ? notifiedRaw : []);
     const sk = hexToBytes(paired.skHex);
     const devices = (roster && roster.devices) || {};
-    const candidates = [];
-
-    for (const evt of events) {
-      try {
-        const unwrapped = nip59.unwrapEvent(evt, sk);
-        const env = JSON.parse(unwrapped.content);
-        if (!env || typeof env !== "object") continue;
-        const envId = String(env.id || "");
-        if (envId && notified.has(envId)) continue;
-        const item = formatDecryptedNotification(env, unwrapped.pubkey, devices);
-        if (item) {
-          candidates.push({ sentAt: Number(env.sent_at || 0), item });
-        }
-      } catch {
-        // Ignore undecryptable or malformed events.
-      }
-    }
-
-    if (!candidates.length) return null;
-    candidates.sort((a, b) => b.sentAt - a.sentAt);
-    const best = candidates[0].item;
+    const best = selectNewestPushNotification(events, sk, devices, notified);
+    if (!best) return null;
     if (best.envId) {
       notified.add(best.envId);
       await idbSet(NOTIFIED_IDS_KEY, Array.from(notified).slice(-MAX_NOTIFIED_IDS)).catch(() => {});

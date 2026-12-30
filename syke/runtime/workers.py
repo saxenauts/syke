@@ -28,7 +28,7 @@ from uuid_extensions import uuid7
 logger = logging.getLogger(__name__)
 
 _MAX_WORKERS_PER_THREAD = 4
-_MAX_WORKER_RESULT_PREVIEW_CHARS = 1500
+_MAX_WORKER_RESULT_PREVIEW_CHARS = 100_000
 
 
 def _supports_kwarg(fn: Callable[..., Any], name: str) -> bool:

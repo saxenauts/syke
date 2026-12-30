@@ -677,7 +677,7 @@ def test_active_summary_for_thread_delivers_completed_async_workers_once(
         status_message="Running bash…",
         created_at=100.0,
     )
-    long_findings = "FINDING: " + ("A" * 2000)
+    long_findings = "FINDING: " + ("A" * 4000) + " TAIL_MARKER"
     w_done = WorkerRecord(
         worker_id="wrk_done_1",
         thread_id=tid,
@@ -719,7 +719,8 @@ def test_active_summary_for_thread_delivers_completed_async_workers_once(
     assert "wrk_run_1" in peek
     assert "wrk_done_1" in peek
     assert "FINDING:" in peek
-    assert "[truncated]" in peek
+    assert "TAIL_MARKER" in peek
+    assert "[truncated]" not in peek
     assert "wrk_fail_1" in peek
     assert "Timed out waiting for linter" in peek
     assert "MUST NOT LEAK CROSS-THREAD" not in peek
