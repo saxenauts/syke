@@ -27,7 +27,7 @@ def detect_install_method() -> str:
     except (OSError, RuntimeError, ValueError):
         target = None
 
-    target_str = str(target) if target is not None else ""
+    target_str = str(target).replace("\\", "/") if target is not None else ""
     if "/uv/tools/" in target_str:
         return "uv_tool"
 

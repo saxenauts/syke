@@ -9,9 +9,9 @@ from typing import Any, NoReturn
 from urllib.parse import quote
 
 import click
-from rich.console import Console
 
 from syke.cli_support.exit_codes import EXIT_HUMAN_REQUIRED, EXIT_RUNTIME, build_error_envelope
+from syke.cli_support.render import console
 from syke.config import DEFAULT_USER
 from syke.daemon.ipc import (
     DaemonIpcProtocolError,
@@ -57,8 +57,6 @@ from syke.net.sync import (
     queue_envelope_to_peers,
     sync_once,
 )
-
-console = Console()
 
 
 def _format_age(ts: int, now: int) -> str:

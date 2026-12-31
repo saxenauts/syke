@@ -12,9 +12,9 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import click
-from rich.console import Console
 
 from syke.cli_commands.page import _clean_device_name, parse_ttl_seconds
+from syke.cli_support.render import console
 from syke.net.blossom import BlossomClient, BlossomError
 from syke.net.crypto import encrypt_html_blob
 from syke.net.devices import has_coadmin_authority, load_devices_state
@@ -32,8 +32,6 @@ from syke.pages.store import (
     pop_pending_public_share,
     stage_public_share,
 )
-
-console = Console()
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")

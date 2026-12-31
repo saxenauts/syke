@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import cast
 
 import click
-from rich.console import Console
 
 from syke.cli_support.auth_flow import (
     ensure_setup_pi_runtime,
@@ -22,7 +21,7 @@ from syke.cli_support.auth_flow import (
 from syke.cli_support.exit_codes import EXIT_RUNTIME, SykeAuthException
 from syke.cli_support.installers import run_managed_checkout_install
 from syke.cli_support.providers import provider_payload
-from syke.cli_support.render import render_section
+from syke.cli_support.render import console, render_section
 from syke.cli_support.setup_support import (
     build_setup_inspect_payload,
     choose_setup_sources_interactive,
@@ -37,8 +36,6 @@ from syke.runtime.macos_filesystem_access import (
     run_macos_filesystem_access_check,
 )
 from syke.source_selection import set_selected_sources
-
-console = Console()
 
 
 def _launch_background_onboarding(

@@ -7,16 +7,14 @@ import time
 from pathlib import Path
 
 import click
-from rich.console import Console
 
+from syke.cli_support.render import console
 from syke.config import user_syke_db_path
 from syke.net.devices import active_peer_pubkeys, has_coadmin_authority, load_devices_state
 from syke.net.keys import load_network_config
 from syke.net.outbox import NetOutboxDB
 from syke.net.peer_state import PeerStateDB
 from syke.pages.store import load_pins, network_dir
-
-console = Console()
 
 
 def _detect_llm_provider() -> str:
