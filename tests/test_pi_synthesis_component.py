@@ -185,3 +185,67 @@ def test_synthesis_restores_before_repairing_in_the_same_rpc_session(
     finally:
         db.close()
         runtime_module.stop_pi_runtime()
+
+
+def test_completed_receipts_acknowledge_only_the_exact_records_they_saw(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import syke.control as control_module
+    from syke.control import admit_record, list_records, pending_records, write_receipt
+
+    control = tmp_path / "control"
+    generated_ids = iter(["record-z", "record-a"])
+    monkeypatch.setattr(control_module, "_new_record_id", lambda: next(generated_ids))
+
+    first = admit_record(
+        control,
+        "plain external record",
+        received_at_override="2026-08-02T10:00:00+00:00",
+    )
+    second_payload = '{"kind":"correction","nested":{"value":2}}'
+    second = admit_record(
+        control,
+        second_payload,
+        received_at_override="2026-08-02T10:00:01+00:00",
+    )
+    assert [row["payload"] for row in list_records(control)] == [
+        "plain external record",
+        second_payload,
+    ]
+
+    write_receipt(
+        control,
+        {
+            "id": "failed-cycle",
+            "started_at": "2026-08-02T10:01:00+00:00",
+            "completed_at": "2026-08-02T10:01:01+00:00",
+            "status": "failed",
+            "session_id": "failed-session",
+            "acknowledged_record_ids": [first, second],
+            "memex_updated": False,
+            "state_change": None,
+        },
+    )
+    assert [row["id"] for row in pending_records(control)] == [first, second]
+
+    write_receipt(
+        control,
+        {
+            "id": "accepted-cycle",
+            "started_at": "2026-08-02T10:02:00+00:00",
+            "completed_at": "2026-08-02T10:02:01+00:00",
+            "status": "completed",
+            "session_id": "accepted-session",
+            "acknowledged_record_ids": [first],
+            "memex_updated": False,
+            "state_change": None,
+        },
+    )
+    assert pending_records(control) == [
+        {
+            "id": second,
+            "received_at": "2026-08-02T10:00:01+00:00",
+            "payload": second_payload,
+        }
+    ]

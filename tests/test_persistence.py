@@ -413,3 +413,39 @@ def test_outer_transaction_defers_memories_links_and_memex(tmp_path: Path) -> No
             assert _memory_row(observer, "b") is not None
             assert observer.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0] == 1
             assert observer.get_memex("u1")["content"] == "map"
+
+
+def test_memex_budget_o200k_base_accepts_2000_tokens_and_rejects_2001() -> None:
+    import tiktoken
+
+    from syke.memory.memex_budget import (
+        MEMEX_TOKEN_ENCODING,
+        MEMEX_TOKEN_LIMIT,
+        count_memex_tokens,
+        format_memex_projection,
+        measure_memex,
+        strip_memex_header,
+    )
+
+    sample = "Routes: native sessions, records, receipts, and graph evidence."
+    expected = len(tiktoken.get_encoding(MEMEX_TOKEN_ENCODING).encode_ordinary(sample))
+    assert count_memex_tokens(sample) == expected
+
+    exact_limit = " x" * MEMEX_TOKEN_LIMIT
+    one_over = exact_limit + " x"
+
+    assert measure_memex(exact_limit) == {
+        "tokens": 2_000,
+        "limit": 2_000,
+        "encoding": "o200k_base",
+        "fill_pct": 100,
+        "over_budget": False,
+    }
+    over = measure_memex(one_over)
+    assert over["tokens"] == 2_001
+    assert over["over_budget"] is True
+
+    rendered = format_memex_projection("current route")
+    assert rendered.startswith("# MEMEX [2 / 2,000 tokens · 0% · o200k_base]")
+    assert strip_memex_header(rendered) == "current route"
+    assert count_memex_tokens(rendered) == 2

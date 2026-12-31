@@ -4,20 +4,34 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
 from nostr_sdk import Keys
 
+from syke.cli_commands import record as record_cmd
+from syke.control import admit_record, pending_records
+from syke.daemon import ipc as ipc_mod
+from syke.daemon.daemon import SykeDaemon
+from syke.daemon.ipc import (
+    AMBIENT_SANDBOX_SCOPES,
+    DaemonIpcRemoteError,
+    DaemonIpcServer,
+    ScopedIpcRegistry,
+    daemon_record_admit,
+)
 from syke.distribution.context_files import _get_skill_content
 from syke.distribution.hooks import install_harness_integrations
 from syke.entrypoint import PRIMARY_COMMANDS, cli
+from syke.llm.backends import pi_synthesis
 from syke.net.devices import (
     ensure_owner_host_initialized,
     load_or_create_owner_identity,
@@ -30,6 +44,7 @@ from syke.net.runtime import (
     compute_local_evidence_watermark,
     emit_post_synthesis_peer_note,
 )
+from syke.net.sync import backfill_cards_to_peers
 from syke.pages.bundle import bundle_html_file
 from syke.pages.store import (
     load_pins,
@@ -907,3 +922,201 @@ def test_runtime_excludes_local_only_spaces_from_active_projects_and_peer_notes(
     assert emit_post_synthesis_peer_note(db, "u1", {"status": "completed"}, home=home) is False
     assert len(outbox.pending_outbox()) == 1
     db.conn.close()
+
+
+# ── 8. backfill_cards_to_peers local_only Space Safeguard ────────────────────
+
+
+def test_backfill_cards_skips_local_only_flag_and_local_only_space_paths(tmp_path: Path) -> None:
+    """local_only pins (explicit flag or source_path in local_only Space) NEVER backfill."""
+    ensure_owner_host_initialized(home=tmp_path)
+    owner = load_or_create_owner_identity(home=tmp_path)
+    peer_pk = Keys.generate().public_key().to_hex()
+    cert = sign_device_cert(owner, device_pubkey_hex=peer_pk, device_name="Phone", device_os="iOS")
+    register_paired_peer(
+        peer_pubkey=peer_pk,
+        peer_name="Phone",
+        peer_os="iOS",
+        cert_json=cert,
+        home=tmp_path,
+    )
+
+    vault_dir = tmp_path / "vault_space"
+    public_dir = tmp_path / "public_pages"
+    vault_dir.mkdir()
+    public_dir.mkdir()
+    add_space("vault", [str(vault_dir)], name="Vault", local_only=True, home=tmp_path)
+
+    now = int(time.time())
+    # 1. Normal shareable pin -> MUST backfill
+    upsert_pin(
+        {
+            "id": "pin-public",
+            "title": "Public Report",
+            "source_path": str(public_dir / "report.html"),
+            "source_machine": "workstation",
+            "sha256": "1" * 64,
+            "relay_url": "https://relay.mysyke.com",
+            "key_b64url": "k_public",
+            "expires_at": now + 3600,
+        },
+        home=tmp_path,
+    )
+    # 2. Explicit local_only=True pin -> MUST NOT backfill
+    upsert_pin(
+        {
+            "id": "pin-flag-local",
+            "title": "Flagged Local Only",
+            "source_path": str(public_dir / "flagged.html"),
+            "source_machine": "workstation",
+            "sha256": "2" * 64,
+            "relay_url": "https://relay.mysyke.com",
+            "key_b64url": "k_flag",
+            "local_only": True,
+            "expires_at": now + 3600,
+        },
+        home=tmp_path,
+    )
+    # 3. Path inside local_only Space (even without explicit local_only flag) -> MUST NOT backfill
+    upsert_pin(
+        {
+            "id": "pin-path-local",
+            "title": "Vault Secret HTML",
+            "source_path": str(vault_dir / "secret.html"),
+            "source_machine": "workstation",
+            "sha256": "3" * 64,
+            "relay_url": "https://relay.mysyke.com",
+            "key_b64url": "k_path",
+            "expires_at": now + 3600,
+        },
+        home=tmp_path,
+    )
+
+    queued = backfill_cards_to_peers(target_pubkeys=[peer_pk], home=tmp_path)
+    assert queued == 1
+    assert len(NetOutboxDB(home=tmp_path).pending_outbox()) == 1
+
+
+# ── 9. Daemon record_admit IPC & synthesis incoming records local_only walls ─
+
+
+def test_daemon_record_admit_preserves_space_and_local_only_and_record_cmd_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    ctrl = tmp_path / "control"
+    vault_root = tmp_path / "vault"
+    vault_root.mkdir(parents=True)
+    (home / ".syke").mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SYKE_CONTROL_ROOT", str(ctrl))
+    add_space("vault", [str(vault_root)], name="Vault", local_only=True, home=home)
+
+    daemon = SykeDaemon("alice")
+    registry = ScopedIpcRegistry()
+    tok = registry.register(scopes=AMBIENT_SANDBOX_SCOPES)
+
+    sock_dir = Path("/tmp") / f"syke-sp-{os.getpid()}-{os.urandom(3).hex()}"
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    sock_path = sock_dir / "ro.sock"
+    server = DaemonIpcServer(
+        "alice",
+        allow_privileged=False,
+        socket_path=sock_path,
+        token_registry=registry,
+        record_admit_handler=daemon._handle_ipc_record_admit,
+    )
+    assert server.start() is True
+    try:
+        monkeypatch.setenv("SYKE_DAEMON_RO_SOCKET", str(sock_path))
+        monkeypatch.setenv("SYKE_IPC_TOKEN", tok)
+
+        res = daemon_record_admit(
+            "alice",
+            text="Confidential Space decision",
+            share=False,
+            space_id="vault",
+            local_only=True,
+        )
+        assert res["ok"] is True
+        rec_path = ctrl / "records" / f"{res['record_id']}.json"
+        assert rec_path.is_file()
+        saved = json.loads(rec_path.read_text(encoding="utf-8"))
+        assert saved["payload"] == "Confidential Space decision"
+        assert saved["space_id"] == "vault"
+        assert saved["local_only"] is True
+
+        # Restricted socket still rejects share=True on local_only record.
+        with pytest.raises(DaemonIpcRemoteError, match="share=True is forbidden"):
+            daemon_record_admit(
+                "alice",
+                text="Should not share",
+                share=True,
+                space_id="vault",
+                local_only=True,
+            )
+    finally:
+        server.stop()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+    # Verify record._admit_via_daemon_ipc FAILS CLOSED if daemon_record_admit does not accept
+    # space_id/local_only (never silently retries and leaks as global).
+    legacy_calls: list[dict[str, Any]] = []
+
+    def _legacy_admit(user_id: str, *, text: str, share: bool = False) -> dict[str, Any]:
+        legacy_calls.append({"user_id": user_id, "text": text, "share": share})
+        return {"ok": True, "record_id": "leaked_global"}
+
+    monkeypatch.setattr(ipc_mod, "daemon_record_admit", _legacy_admit)
+    with pytest.raises(TypeError):
+        record_cmd._admit_via_daemon_ipc(
+            "alice",
+            text="Must not leak as global",
+            share=False,
+            space_id="vault",
+            local_only=True,
+        )
+    assert legacy_calls == []
+
+
+def test_synthesis_incoming_records_block_preserves_space_and_local_only_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    ctrl = tmp_path / "control"
+    vault_root = tmp_path / "vault"
+    vault_root.mkdir(parents=True)
+    (home / ".syke").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    add_space("vault", [str(vault_root)], name="Vault", local_only=True, home=home)
+
+    # 1. Ordinary global record only -> no local_only isolation banner added.
+    ctrl_global = tmp_path / "ctrl_global"
+    g_id = admit_record(ctrl_global, "Ordinary global note")
+    global_block, global_inc = pi_synthesis._build_incoming_records_block(
+        pending_records(ctrl_global),
+        record_dir=ctrl_global / "records",
+    )
+    assert [r["id"] for r in global_inc] == [g_id]
+    assert "local_only=true" not in global_block
+    assert "ISOLATION RULE" not in global_block
+
+    # 2. Mixed batch with local_only record -> tags preserved + strict isolation rule included.
+    rec_global = admit_record(ctrl, "Public milestone")
+    rec_work = admit_record(ctrl, "Shared space fact", space_id="proj", local_only=False)
+    rec_vault = admit_record(ctrl, "Confidential NDA note", space_id="vault", local_only=True)
+
+    block, included = pi_synthesis._build_incoming_records_block(
+        pending_records(ctrl),
+        record_dir=ctrl / "records",
+    )
+    assert len(block) <= pi_synthesis.INCOMING_RECORD_CONTEXT_CHAR_LIMIT
+    assert [r["id"] for r in included] == [rec_global, rec_work, rec_vault]
+    assert f"record {rec_work}" in block and "space=proj" in block
+    assert f"record {rec_vault}" in block and "space=vault | local_only=true" in block
+    assert "ISOLATION RULE" in block
+    assert "MUST NOT be written into global `syke.db`, global `MEMEX.md`" in block
+    assert "workspace/spaces/<space_id>/MEMEX.md" in block

@@ -889,3 +889,263 @@ def test_recovery_point_refuses_large_full_copy_fallback(
                 cycle_id=cycle_id,
                 max_full_copy_fallback_bytes=1,
             )
+
+
+def test_memex_history_write_is_headerless_immutable_and_receipt_linked(tmp_path: Path) -> None:
+    from syke.memory.memex_history import (
+        load_accepted_memex_versions,
+        memex_content_sha256,
+        write_memex_version,
+    )
+
+    control = tmp_path / "control"
+    completed_at = "2026-08-10T10:00:00+00:00"
+    content = "# MEMEX [99 / 2,000 tokens]\n\n# Current\n\nFact.\n"
+
+    link = write_memex_version(
+        control,
+        cycle_id="cycle-1",
+        session_id="session-1",
+        completed_at=completed_at,
+        content=content,
+        previous_content="old body",
+    )
+    assert link == {
+        "path": "memex-history/cycle-1.json",
+        "sha256": memex_content_sha256("# Current\n\nFact."),
+    }
+    stored = json.loads((control / link["path"]).read_text(encoding="utf-8"))
+    assert stored == {
+        "schema_version": 1,
+        "cycle_id": "cycle-1",
+        "session_id": "session-1",
+        "completed_at": completed_at,
+        "content_sha256": link["sha256"],
+        "content": "# Current\n\nFact.",
+    }
+    receipt = {
+        "id": "cycle-1",
+        "status": "completed",
+        "session_id": "session-1",
+        "completed_at": completed_at,
+        "memex_version": link,
+    }
+    assert load_accepted_memex_versions(control, [receipt]) == [stored]
+
+    # Idempotent rewrite succeeds; conflicting overwrite raises.
+    assert (
+        write_memex_version(
+            control,
+            cycle_id="cycle-1",
+            session_id="session-1",
+            completed_at=completed_at,
+            content=content,
+            previous_content="old body",
+        )
+        == link
+    )
+    with pytest.raises(RuntimeError, match="conflicts with existing file"):
+        write_memex_version(
+            control,
+            cycle_id="cycle-1",
+            session_id="session-1",
+            completed_at=completed_at,
+            content="different accepted body",
+            previous_content="old body",
+        )
+
+    # Adjacent noop is suppressed; revert writes a new version.
+    assert (
+        write_memex_version(
+            control,
+            cycle_id="cycle-noop",
+            session_id="session-noop",
+            completed_at="2026-08-10T10:01:00+00:00",
+            content="# MEMEX [1 / 2,000 tokens]\n\n# Current\n\nFact.",
+            previous_content="# Current\n\nFact.\n",
+        )
+        is None
+    )
+    assert not (control / "memex-history" / "cycle-noop.json").exists()
+    reverted = write_memex_version(
+        control,
+        cycle_id="cycle-revert",
+        session_id="session-revert",
+        completed_at="2026-08-10T10:02:00+00:00",
+        content="old body",
+        previous_content="# Current\n\nFact.",
+    )
+    assert reverted is not None
+    assert reverted["sha256"] != link["sha256"]
+
+
+def test_memex_history_reader_blocks_traversal_bad_hash_and_orphans(tmp_path: Path) -> None:
+    from syke.memory.memex_history import load_accepted_memex_versions, write_memex_version
+
+    control = tmp_path / "control"
+    earlier_link = write_memex_version(
+        control,
+        cycle_id="cycle-earlier",
+        session_id="session-earlier",
+        completed_at="2026-08-10T10:00:00+00:00",
+        content="earlier body",
+        previous_content="old body",
+    )
+    later_link = write_memex_version(
+        control,
+        cycle_id="cycle-later",
+        session_id="session-later",
+        completed_at="2026-08-10T12:00:00+00:00",
+        content="later body",
+        previous_content="earlier body",
+    )
+    orphan_link = write_memex_version(
+        control,
+        cycle_id="cycle-orphan",
+        session_id="session-orphan",
+        completed_at="2026-08-10T11:00:00+00:00",
+        content="orphan body",
+        previous_content="earlier body",
+    )
+    assert earlier_link is not None
+    assert later_link is not None
+    assert orphan_link is not None
+
+    valid_earlier = {
+        "id": "cycle-earlier",
+        "status": "completed",
+        "session_id": "session-earlier",
+        "completed_at": "2026-08-10T10:00:00+00:00",
+        "memex_version": earlier_link,
+    }
+    valid_later = {
+        "id": "cycle-later",
+        "status": "completed",
+        "session_id": "session-later",
+        "completed_at": "2026-08-10T12:00:00+00:00",
+        "memex_version": later_link,
+    }
+    receipts = [
+        valid_later,
+        {**valid_earlier, "id": "cycle-other"},
+        {**valid_earlier, "session_id": "session-other"},
+        {**valid_earlier, "completed_at": "2026-08-10T10:00:01+00:00"},
+        {**valid_earlier, "memex_version": {**earlier_link, "sha256": "0" * 64}},
+        {
+            **valid_earlier,
+            "memex_version": {**earlier_link, "path": "memex-history/../cycle-earlier.json"},
+        },
+        {
+            "id": "cycle-orphan",
+            "status": "failed",
+            "session_id": "session-orphan",
+            "completed_at": "2026-08-10T11:00:00+00:00",
+            "memex_version": orphan_link,
+        },
+        valid_earlier,
+    ]
+    accepted = load_accepted_memex_versions(control, receipts)
+    assert [version["cycle_id"] for version in accepted] == ["cycle-earlier", "cycle-later"]
+
+
+def test_receipt_failure_leaves_marker_and_hides_orphan_memex_version(
+    user_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_synthesis_paths: None,
+) -> None:
+    from types import SimpleNamespace
+
+    import syke.runtime as runtime_module
+    from syke.control import list_receipts
+    from syke.llm import pi_client
+    from syke.llm.backends import pi_synthesis
+    from syke.memory import memex_history
+
+    _ = isolated_synthesis_paths
+    db = SykeDB(tmp_path / "syke.db", user_id=user_id)
+    update_memex(db, user_id, "accepted memex")
+    monkeypatch.setattr(pi_synthesis, "MEMEX_PATH", tmp_path / "MEMEX.md")
+
+    def _prompt(_prompt: str, **_kwargs) -> SimpleNamespace:
+        update_memex(db, user_id, "unaccepted memex")
+        return SimpleNamespace(
+            ok=True,
+            output="done",
+            duration_ms=5,
+            cost_usd=0.0,
+            input_tokens=10,
+            output_tokens=4,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            provider="kimi-coding",
+            response_model="k2p5",
+            response_id="response-1",
+            stop_reason="stop",
+            session_id="session-native",
+            session_file="session.jsonl",
+            session_name="syke synthesis",
+            tool_calls=[],
+            num_turns=1,
+        )
+
+    monkeypatch.setattr(
+        pi_client,
+        "resolve_pi_launch_binding",
+        lambda model_override=None: pi_client.PiLaunchBinding(
+            provider="kimi-coding",
+            model=model_override or "k2p5",
+        ),
+    )
+    runtime = SimpleNamespace(
+        is_alive=True,
+        model="k2p5",
+        prompt=_prompt,
+        status=lambda: {
+            "workspace": str(pi_synthesis.WORKSPACE_ROOT),
+            "pid": 1,
+            "uptime_s": 1,
+            "session_count": 1,
+        },
+    )
+    monkeypatch.setattr(runtime_module, "start_pi_runtime", lambda **kwargs: runtime)
+    monkeypatch.setattr(
+        pi_synthesis,
+        "_validate_cycle_output",
+        lambda *args: {"valid": True, "issues": [], "stats": {}},
+    )
+
+    attempted_statuses: list[str] = []
+
+    def _fail_receipt(_control_dir: Path, receipt: dict[str, object]) -> None:
+        attempted_statuses.append(str(receipt["status"]))
+        assert db.conn.in_transaction is False
+        with sqlite3.connect(db.db_path) as observer:
+            committed = observer.execute(
+                "SELECT content FROM current_memex WHERE singleton = 1"
+            ).fetchone()
+        expected = "unaccepted memex" if receipt["status"] == "completed" else "accepted memex"
+        assert committed == (expected,)
+        raise OSError("receipt unavailable")
+
+    monkeypatch.setattr(pi_synthesis, "write_receipt", _fail_receipt)
+    control_dir = pi_synthesis.SESSIONS_DIR.parent
+
+    try:
+        result = pi_synthesis.pi_synthesize(
+            db,
+            user_id,
+            skill_override="base synthesis prompt",
+            workspace_root=tmp_path,
+            first_run=False,
+        )
+        assert result["status"] == "failed"
+        assert db.get_memex(user_id)["content"] == "accepted memex"
+        marker = db_safety.load_recovery_in_progress(user_id)
+        assert marker is not None
+        assert marker.cycle_id == result["cycle_id"]
+        assert attempted_statuses == ["completed", "failed"]
+        assert list_receipts(control_dir) == []
+        assert memex_history.load_accepted_memex_versions(control_dir, []) == []
+    finally:
+        db.close()

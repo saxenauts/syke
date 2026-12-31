@@ -103,10 +103,12 @@ def _real_pi_node_modules() -> Path:
             "prepared Pi runtime package name did not match "
             f"{PI_PACKAGE}: {package_data.get('name')!r}"
         )
-    if package_data.get("version") != PI_PACKAGE_VERSION:
+    from syke.llm.pi_install import _version_tuple
+
+    ver = str(package_data.get("version") or "").strip()
+    if not ver or _version_tuple(ver) < _version_tuple(PI_PACKAGE_VERSION):
         pytest.fail(
-            "prepared Pi runtime package version did not match "
-            f"{PI_PACKAGE_VERSION}: {package_data.get('version')!r}"
+            f"prepared Pi runtime package version {ver!r} is below minimum {PI_PACKAGE_VERSION}"
         )
     return node_modules
 
