@@ -7,8 +7,65 @@ import time
 
 from rich.console import Console
 from rich.markup import escape
+from rich.segment import Segment
 
-console = Console()
+_ASCII_SYMBOL_FALLBACKS: tuple[tuple[str, str], ...] = (
+    ("\u2713", "OK"),
+    ("\u2717", "FAIL"),
+    ("\u2192", "->"),
+    ("\u2014", "-"),
+    ("\u2013", "-"),
+    ("\u2026", "..."),
+    ("\u2022", "*"),
+    ("\u00b7", "."),
+    ("\u2500", "-"),
+    ("\u2550", "="),
+)
+
+
+def _is_utf_encoding(encoding: str | None) -> bool:
+    if not encoding:
+        return True
+    normalized = encoding.lower().replace("_", "-")
+    return normalized.startswith("utf-") or normalized in {"utf8", "utf16", "utf32"}
+
+
+def _sanitize_for_encoding(text: str, encoding: str) -> str:
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        sanitized = text
+        for src, replacement in _ASCII_SYMBOL_FALLBACKS:
+            if src in sanitized:
+                sanitized = sanitized.replace(src, replacement)
+        return sanitized.encode(encoding, errors="replace").decode(encoding)
+
+
+class _EncodingSafeConsole(Console):
+    """Rich Console that degrades non-encodable symbols on legacy encodings (e.g. cp1252)."""
+
+    def _check_buffer(self) -> None:
+        encoding = self.encoding
+        if encoding and not _is_utf_encoding(encoding):
+            with self._lock:
+                if self._buffer_index == 0 and not self.quiet:
+                    self._buffer[:] = [
+                        Segment(
+                            _sanitize_for_encoding(seg.text, encoding),
+                            seg.style,
+                            seg.control,
+                        )
+                        for seg in self._buffer
+                    ]
+        super()._check_buffer()
+
+
+def make_console(**kwargs) -> Console:
+    return _EncodingSafeConsole(**kwargs)
+
+
+console = make_console()
 
 
 def render_provider_summary(provider_info: dict[str, object], *, indent: str = "") -> None:

@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -44,11 +45,13 @@ PI_SCHEMA_VERSION = "1.3.27"
 
 PI_SCHEMA_SPEC = f"{PI_SCHEMA_PACKAGE}@{PI_SCHEMA_VERSION}"
 
+_IS_WINDOWS = sys.platform == "win32"
+
 PI_LOCAL_PREFIX = Path.home() / ".syke" / "pi"
 
-PI_BIN = Path.home() / ".syke" / "bin" / "pi"
+PI_BIN = Path.home() / ".syke" / "bin" / ("pi.cmd" if _IS_WINDOWS else "pi")
 
-PI_NODE_BIN = Path.home() / ".syke" / "bin" / "node"
+PI_NODE_BIN = Path.home() / ".syke" / "bin" / ("node.exe" if _IS_WINDOWS else "node")
 
 PI_PACKAGE_ROOT = PI_LOCAL_PREFIX / "node_modules" / "@earendil-works" / "pi-coding-agent"
 
@@ -81,6 +84,36 @@ _MINIMUM_NODE_VERSION = (22, 19, 0)
 _NODE_REQUIREMENT = "Node.js 22.19+ with Zstandard support"
 
 
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _windows_node_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    for env_var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_var)
+        if not base:
+            continue
+        base_path = Path(base)
+        candidates.append(base_path / "nodejs" / "node.exe")
+        if env_var == "LOCALAPPDATA":
+            candidates.append(base_path / "Programs" / "nodejs" / "node.exe")
+    return candidates
+
+
+def _windows_npm_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    for env_var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_var)
+        if not base:
+            continue
+        base_path = Path(base)
+        candidates.append(base_path / "nodejs" / "npm.cmd")
+        if env_var == "LOCALAPPDATA":
+            candidates.append(base_path / "Programs" / "nodejs" / "npm.cmd")
+    return candidates
+
+
 def _find_executable(name: str, candidates: list[Path]) -> Path | None:
     resolved = shutil.which(name)
     if resolved:
@@ -94,7 +127,45 @@ def _find_executable(name: str, candidates: list[Path]) -> Path | None:
     return None
 
 
+def _ensure_windows_copy(dest_path: Path, target_path: Path) -> Path:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    source = target_path.resolve()
+
+    if dest_path.is_symlink():
+        dest_path.unlink()
+    elif dest_path.exists():
+        try:
+            src_stat = source.stat()
+            dst_stat = dest_path.stat()
+            if (
+                dest_path.is_file()
+                and src_stat.st_size == dst_stat.st_size
+                and int(src_stat.st_mtime_ns) == int(dst_stat.st_mtime_ns)
+            ):
+                return dest_path
+        except OSError:
+            pass
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest_path.name}.",
+        suffix=".tmp",
+        dir=dest_path.parent,
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(source, tmp_path)
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dest_path
+
+
 def _ensure_symlink(link_path: Path, target_path: Path) -> Path:
+    if _is_windows():
+        return _ensure_windows_copy(link_path, target_path)
+
     link_path.parent.mkdir(parents=True, exist_ok=True)
 
     if link_path.is_symlink():
@@ -167,16 +238,21 @@ def ensure_node_binary() -> Path:
         supported, detail = _node_supports_pi_runtime(PI_NODE_BIN)
         if supported:
             return PI_NODE_BIN
-        if PI_NODE_BIN.is_symlink():
+        if PI_NODE_BIN.is_symlink() or _is_windows():
             PI_NODE_BIN.unlink()
         else:
             raise RuntimeError(f"Syke's Pi runtime requires {_NODE_REQUIREMENT}. Found {detail}")
 
     candidates: list[Path] = []
-    resolved = shutil.which("node")
-    if resolved:
-        candidates.append(Path(resolved).expanduser().resolve())
-    candidates.extend(candidate.resolve() for candidate in _NODE_CANDIDATES if candidate.exists())
+    node_names = ("node.exe", "node") if _is_windows() else ("node",)
+    for name in node_names:
+        resolved = shutil.which(name)
+        if resolved:
+            candidates.append(Path(resolved).expanduser().resolve())
+    platform_candidates = _windows_node_candidates() if _is_windows() else _NODE_CANDIDATES
+    candidates.extend(
+        candidate.resolve() for candidate in platform_candidates if candidate.exists()
+    )
 
     seen: set[Path] = set()
     unsupported: list[str] = []
@@ -199,13 +275,23 @@ def ensure_node_binary() -> Path:
 
 
 def _resolve_npm_binary() -> str:
-    npm = _find_executable("npm", _NPM_CANDIDATES)
+    if _is_windows():
+        npm = _find_executable("npm.cmd", _windows_npm_candidates()) or _find_executable(
+            "npm", _windows_npm_candidates()
+        )
+    else:
+        npm = _find_executable("npm", _NPM_CANDIDATES)
     if npm is None:
         raise RuntimeError(
             "Syke's Pi runtime requires npm to install Pi locally. Install Node.js from "
             "https://nodejs.org"
         )
     return str(npm)
+
+
+def _cmd_quote(value: str | Path) -> str:
+    escaped = str(value).replace("%", "%%").replace('"', '""')
+    return f'"{escaped}"'
 
 
 def _write_pi_launcher(node_bin: Path) -> Path:
@@ -218,9 +304,13 @@ def _write_pi_launcher(node_bin: Path) -> Path:
         PI_BIN.unlink()
     elif PI_BIN.exists() and not PI_BIN.is_file():
         PI_BIN.unlink()
-    launcher = f'#!/bin/sh\nexec "{node_bin}" "{PI_CLI_JS}" "$@"\n'
-    PI_BIN.write_text(launcher, encoding="utf-8")
-    PI_BIN.chmod(PI_BIN.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    if _is_windows():
+        launcher = f"@echo off\r\n{_cmd_quote(node_bin)} {_cmd_quote(PI_CLI_JS)} %*\r\n"
+        PI_BIN.write_text(launcher, encoding="utf-8", newline="")
+    else:
+        launcher = f'#!/bin/sh\nexec "{node_bin}" "{PI_CLI_JS}" "$@"\n'
+        PI_BIN.write_text(launcher, encoding="utf-8")
+        PI_BIN.chmod(PI_BIN.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return PI_BIN
 
 
@@ -881,24 +971,49 @@ def resolve_pi_binary() -> str:
     return ensure_pi_binary()
 
 
+def _minimal_probe_env() -> dict[str, str]:
+    home = str(Path.home())
+    if _is_windows():
+        system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+        comspec = os.environ.get("COMSPEC") or str(Path(system_root) / "System32" / "cmd.exe")
+        env = {
+            "HOME": home,
+            "USERPROFILE": home,
+            "SYSTEMROOT": system_root,
+            "WINDIR": system_root,
+            "COMSPEC": comspec,
+            "PATH": str(Path(system_root) / "System32"),
+        }
+        for key in ("PATHEXT", "TEMP", "TMP", "SYSTEMDRIVE"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+        return env
+    return {
+        "HOME": home,
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+    }
+
+
 def get_pi_version(*, install: bool = False, minimal_env: bool = False) -> str:
     """Return Pi version through Syke's stable launcher.
 
-    When ``minimal_env`` is true, simulate a launchd-style cold environment with
-    a stripped PATH to catch shell-dependent runtime failures.
+    When ``minimal_env`` is false, read the validated installed package manifest
+    directly instead of launching the full Pi CLI. When ``minimal_env`` is true,
+    execute the launcher in a stripped cold-start environment to catch
+    shell-dependent runtime failures.
     """
     launcher = PI_BIN
     _validate_pi_install(PI_LOCAL_PREFIX)
     if not launcher.exists():
         raise FileNotFoundError(f"Pi launcher not found at {launcher}")
 
-    env: dict[str, str] | None = None
-    if minimal_env:
-        env = {
-            "HOME": str(Path.home()),
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-        }
+    if not minimal_env:
+        installed = _installed_pi_version(PI_LOCAL_PREFIX)
+        if installed:
+            return installed
 
+    env = _minimal_probe_env() if minimal_env else None
     result = subprocess.run(
         [str(launcher), "--version"],
         capture_output=True,

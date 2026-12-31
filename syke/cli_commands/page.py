@@ -15,9 +15,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import click
-from rich.console import Console
 
 from syke.cli_support.exit_codes import EXIT_HUMAN_REQUIRED, build_error_envelope
+from syke.cli_support.render import console
 from syke.config import DEFAULT_USER
 from syke.daemon.ipc import poke_daemon_net
 from syke.net import ask_remote
@@ -44,7 +44,6 @@ from syke.pages.store import (
 from syke.spaces import SPACES_PATH, has_symlink_component, resolve_space_for_path
 
 log = logging.getLogger(__name__)
-console = Console()
 
 _TTL_RE = re.compile(r"^(\d+)\s*([smhd])$", re.IGNORECASE)
 _AGENT_ENV_MARKERS = (

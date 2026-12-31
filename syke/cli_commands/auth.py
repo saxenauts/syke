@@ -8,7 +8,6 @@ import sys
 from typing import cast
 
 import click
-from rich.console import Console
 from rich.markup import escape
 
 from syke.cli_support.auth_flow import (
@@ -19,11 +18,14 @@ from syke.cli_support.auth_flow import (
 )
 from syke.cli_support.exit_codes import SykeAuthException, SykeRuntimeException
 from syke.cli_support.providers import describe_provider, provider_payload
-from syke.cli_support.render import render_provider_summary, render_section, render_setup_line
+from syke.cli_support.render import (
+    console,
+    render_provider_summary,
+    render_section,
+    render_setup_line,
+)
 from syke.cli_support.setup_support import run_setup_stage
 from syke.llm.env import evaluate_provider_readiness
-
-console = Console()
 
 _KNOWN_PI_PROVIDER_IDS = frozenset(
     {

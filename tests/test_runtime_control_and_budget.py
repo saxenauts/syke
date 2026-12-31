@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -782,3 +786,167 @@ def test_rpc_event_stream_real_pipe_eof_and_idle_stall_watchdog() -> None:
         t4.join(2.0)
         w4.close()
         r4.close()
+
+
+def _seed_fake_pi_prefix(prefix: Path, *, version: str, cli_body: str) -> Path:
+    pi_pkg = prefix / "node_modules" / "@earendil-works" / "pi-coding-agent"
+    schema_pkg = prefix / "node_modules" / "typebox"
+    (pi_pkg / "dist").mkdir(parents=True, exist_ok=True)
+    schema_pkg.mkdir(parents=True, exist_ok=True)
+    (prefix / "package.json").write_text(
+        json.dumps(
+            {
+                "dependencies": {
+                    "@earendil-works/pi-coding-agent": version,
+                    "typebox": "1.3.27",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pi_pkg / "package.json").write_text(
+        json.dumps({"name": "@earendil-works/pi-coding-agent", "version": version}),
+        encoding="utf-8",
+    )
+    (schema_pkg / "package.json").write_text(
+        json.dumps({"name": "typebox", "version": "1.3.27"}),
+        encoding="utf-8",
+    )
+    cli_js = pi_pkg / "dist" / "cli.js"
+    cli_js.write_text(cli_body, encoding="utf-8")
+    return cli_js
+
+
+def test_pi_launcher_provisioning_manifest_version_and_cold_start_invariants(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Real-host invariants for Node provisioning, Pi launcher, fast version read, and cold start."""
+    import syke.llm.pi_install as pi_install
+    import syke.runtime.locator as locator
+
+    prefix = tmp_path / "syke %TEMP% dir" / "pi"
+    bin_dir = tmp_path / "syke" / "bin"
+    version = pi_install.PI_PACKAGE_VERSION
+    is_win = sys.platform == "win32"
+
+    # A fake CLI that exits non-zero if launched without minimal_env, proving
+    # get_pi_version(minimal_env=False) reads package.json while minimal_env=True
+    # genuinely executes the written launcher in a stripped cold-start environment.
+    cli_js = _seed_fake_pi_prefix(
+        prefix,
+        version=version,
+        cli_body=(
+            "const args = process.argv.slice(2);\n"
+            "if (args.includes('--version')) {\n"
+            "  if (process.env.SYKE_UNSTRIPPED_SENTINEL) { process.exit(42); }\n"
+            f"  process.stdout.write({json.dumps(version + chr(10))});\n"
+            "  process.exit(0);\n"
+            "}\n"
+            "process.exit(1);\n"
+        ),
+    )
+
+    pi_bin = bin_dir / ("pi.cmd" if is_win else "pi")
+    node_bin = bin_dir / ("node.exe" if is_win else "node")
+    monkeypatch.setattr(pi_install, "PI_LOCAL_PREFIX", prefix)
+    monkeypatch.setattr(pi_install, "PI_PACKAGE_ROOT", cli_js.parents[1])
+    monkeypatch.setattr(pi_install, "PI_CLI_JS", cli_js)
+    monkeypatch.setattr(pi_install, "PI_BIN", pi_bin)
+    monkeypatch.setattr(pi_install, "PI_NODE_BIN", node_bin)
+    monkeypatch.setenv("SYKE_UNSTRIPPED_SENTINEL", "1")
+
+    node_on_host = shutil.which("node.exe" if is_win else "node")
+    if node_on_host:
+        provisioned_node = pi_install.ensure_node_binary()
+        assert provisioned_node == node_bin
+        assert provisioned_node.is_file()
+        if is_win:
+            assert not provisioned_node.is_symlink()
+
+        launcher = Path(pi_install.ensure_pi_binary())
+        assert launcher == pi_bin
+        assert launcher.is_file()
+        launcher_text = launcher.read_text(encoding="utf-8")
+        if is_win:
+            assert launcher_text.startswith("@echo off")
+            assert str(provisioned_node).replace("%", "%%") in launcher_text
+        else:
+            assert launcher_text.startswith("#!/bin/sh\n")
+
+        # Fast path reads validated package.json without triggering SYKE_UNSTRIPPED_SENTINEL
+        assert pi_install.get_pi_version(install=False) == version
+
+        # Cold-start path genuinely runs the launcher with a stripped environment
+        assert pi_install.get_pi_version(install=False, minimal_env=True) == version
+
+        # Launcher also executes directly with arguments
+        probe = subprocess.run(
+            [str(launcher), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=pi_install._minimal_probe_env(),
+            check=False,
+        )
+        assert probe.returncode == 0
+        assert probe.stdout.strip() == version
+    else:
+        # Even without Node on PATH, verify platform launcher shape and manifest read
+        fake_node = tmp_path / ("node.exe" if is_win else "node")
+        fake_node.write_bytes(b"")
+        pi_install._write_pi_launcher(fake_node)
+        assert pi_bin.is_file()
+        assert pi_install.get_pi_version(install=False) == version
+
+    # Syke launcher uses native .cmd on Windows (preserving %TEMP% in paths) and POSIX sh elsewhere
+    syke_workdir = tmp_path / "work %TEMP% dir"
+    syke_workdir.mkdir(parents=True, exist_ok=True)
+    syke_bin = bin_dir / ("syke.cmd" if is_win else "syke")
+    monkeypatch.setattr(locator, "SYKE_BIN_DIR", bin_dir)
+    monkeypatch.setattr(locator, "SYKE_BIN", syke_bin)
+    written_syke = locator.ensure_syke_launcher(
+        locator.SykeRuntimeDescriptor(
+            mode="python_module",
+            syke_command=(sys.executable, "-c", "import os; print(os.getcwd())"),
+            target_path=Path(sys.executable),
+            working_directory=syke_workdir,
+        )
+    )
+    assert written_syke == syke_bin
+    syke_probe = subprocess.run(
+        [str(written_syke)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert syke_probe.returncode == 0
+    assert Path(syke_probe.stdout.strip()).resolve() == syke_workdir.resolve()
+
+
+def test_encoding_safe_console_handles_cp1252_without_unicode_encode_error() -> None:
+    """Legacy Windows cp1252 consoles must never crash printing checkmarks or arrows."""
+    from syke.cli_support import render
+
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    safe_console = render.make_console(file=stream, legacy_windows=False, force_terminal=False)
+    safe_console.print(
+        "[green]\u2713[/green] Managed install refreshed. "
+        "[red]\u2717[/red] Pi 0.87.0 \u2192 0.87.1 \u2500\u2500\u2500"
+    )
+    stream.flush()
+    rendered = raw.getvalue().decode("cp1252")
+    assert "OK Managed install refreshed." in rendered
+    assert "FAIL Pi 0.87.0 -> 0.87.1 ---" in rendered
+
+    # UTF-8 streams keep original Unicode symbols unchanged
+    utf8_raw = io.BytesIO()
+    utf8_stream = io.TextIOWrapper(utf8_raw, encoding="utf-8", errors="strict")
+    utf8_console = render.make_console(file=utf8_stream, legacy_windows=False, force_terminal=False)
+    utf8_console.print("[green]\u2713[/green] [red]\u2717[/red] \u2192")
+    utf8_stream.flush()
+    utf8_rendered = utf8_raw.getvalue().decode("utf-8")
+    assert "\u2713" in utf8_rendered
+    assert "\u2717" in utf8_rendered
+    assert "\u2192" in utf8_rendered

@@ -16,12 +16,16 @@ from urllib.parse import unquote, urlparse
 from syke.config import PROJECT_ROOT, SYKE_HOME, _is_source_install
 
 SYKE_BIN_DIR = SYKE_HOME / "bin"
-SYKE_BIN = SYKE_BIN_DIR / "syke"
+SYKE_BIN = SYKE_BIN_DIR / ("syke.cmd" if sys.platform == "win32" else "syke")
 
 _SAFE_CLI_CANDIDATES = (
-    Path.home() / ".local" / "bin" / "syke",
-    Path("/opt/homebrew/bin/syke"),
-    Path("/usr/local/bin/syke"),
+    (Path.home() / ".local" / "bin" / "syke.exe",)
+    if sys.platform == "win32"
+    else (
+        Path.home() / ".local" / "bin" / "syke",
+        Path("/opt/homebrew/bin/syke"),
+        Path("/usr/local/bin/syke"),
+    )
 )
 
 
@@ -71,7 +75,8 @@ def _classify_script(path: Path) -> Literal["external_cli", "source_dev"]:
 def _candidate_console_scripts() -> list[Path]:
     candidates: list[Path] = []
 
-    current_script = Path(sys.executable).resolve().parent / "syke"
+    script_name = "syke.exe" if sys.platform == "win32" else "syke"
+    current_script = Path(sys.executable).resolve().parent / script_name
     if _is_executable_file(current_script):
         candidates.append(current_script.resolve())
 
@@ -282,12 +287,26 @@ def resolve_background_syke_runtime() -> SykeRuntimeDescriptor:
     )
 
 
+def _cmd_quote(value: str | Path) -> str:
+    escaped = str(value).replace("%", "%%").replace('"', '""')
+    return f'"{escaped}"'
+
+
 def ensure_syke_launcher(runtime: SykeRuntimeDescriptor | None = None) -> Path:
     """Write the stable Syke launcher used by daemon/service registrations."""
     runtime = runtime or resolve_syke_runtime()
     launcher_path = SYKE_BIN
 
     launcher_path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        win_lines = ["@echo off"]
+        if runtime.working_directory is not None:
+            win_lines.append(f"cd /d {_cmd_quote(runtime.working_directory)} || exit /b 1")
+        quoted_cmd = " ".join(_cmd_quote(part) for part in runtime.syke_command)
+        win_lines.append(f"{quoted_cmd} %*")
+        launcher_path.write_text("\r\n".join(win_lines) + "\r\n", encoding="utf-8", newline="")
+        return launcher_path
+
     launcher_lines = ["#!/bin/sh"]
     if runtime.working_directory is not None:
         launcher_lines.append(f"cd {shlex.quote(str(runtime.working_directory))} || exit 1")
