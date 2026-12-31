@@ -118,7 +118,7 @@ def config_show(ctx: click.Context, raw: bool, use_json: bool) -> None:
         )
         return
 
-    console.print("[bold]syke config[/bold]")
+    console.print("[bold]syke setup config[/bold]")
 
     if config_file.LOAD_ERROR:
         state = f" [red](invalid, using defaults: {config_file.LOAD_ERROR})[/red]"

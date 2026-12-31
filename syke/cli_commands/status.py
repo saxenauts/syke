@@ -69,7 +69,7 @@ def status(ctx: click.Context, use_json: bool) -> None:
             click.echo(json.dumps(info, indent=2))
             return
 
-        console.print(f"\n[bold]syke status[/bold]  [dim]{user_id}[/dim]")
+        console.print(f"\n[bold]syke trust status[/bold]  [dim]{user_id}[/dim]")
         prov = cast(dict[str, object], info["provider"])
         if prov.get("configured"):
             console.print(
@@ -305,12 +305,22 @@ def memex(ctx: click.Context, peer_name: str | None, use_json: bool) -> None:
         if isinstance(projects, list) and projects:
             console.print(f"  Active projects: {', '.join(str(p) for p in projects)}")
         if not notes:
-            console.print("  [dim]No peer notes cached yet from this machine.[/dim]")
+            console.print("  [dim]No peer mirror or notes cached yet from this machine.[/dim]")
         else:
-            console.print(f"  Recent notes ({len(notes)}):")
-            for n in notes[:10]:
-                topic = f"[{n.get('topic')}] " if n.get("topic") else ""
-                console.print(f"    • {topic}{n.get('summary')}")
+            snapshots = [
+                n for n in notes if str(n.get("topic") or "").lower() in {"memex", "synthesis"}
+            ]
+            milestones = [
+                n for n in notes if str(n.get("topic") or "").lower() not in {"memex", "synthesis"}
+            ]
+            if snapshots:
+                console.print("\n[bold]Peer MEMEX:[/bold]")
+                console.print(str(snapshots[0].get("summary") or "").strip())
+            if milestones:
+                console.print(f"\n  Shared notes ({len(milestones)}):")
+                for n in milestones[:10]:
+                    topic = f"[{n.get('topic')}] " if n.get("topic") else ""
+                    console.print(f"    • {topic}{n.get('summary')}")
         console.print(f'\n[dim]For deeper questions: syke ask --on {pname} "<question>"[/dim]\n')
         return
 

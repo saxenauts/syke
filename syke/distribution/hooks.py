@@ -27,7 +27,7 @@ trigger: always_on
 ---
 # Syke Personal Memory Sidekick
 
-- Startup `<syke_memex>` (and `<syke_mesh>` when paired) are injected at session start. Run `syke --json` (<50ms offline) anytime for full orientation (peers, saved pages, health, next actions) or `syke --search "<intent>"` to find any command.
+- Startup `<syke_memex>` (and `<syke_mesh>` when paired) are injected at session start. Run `syke --json` (<50ms offline) anytime for full orientation (peers, saved pages, health, next actions) or `syke <cmd> --schema` for live flags.
 - When you need recall beyond the memex, ask your sidekick with `syke ask "<question>"`. To ask a paired peer, use `syke ask --on <peer> "<question>"` (zero SSH — never fall back to SSH).
 - After completing a durable milestone, decision, or preference, record one concise factual line via `printf '%s\\n' '...' | syke record` (add `--share` to notify paired machines immediately).
 - When you create a user-requested HTML page/report, save it privately for your paired devices with `syke page save <file.html> --title "..."` (files stay untouched in place; returns a key-free `#page=<id>` link).
@@ -439,7 +439,7 @@ if __name__ == "__main__":
 
 
 _GUARD_CLASSIFIER_SNIPPET = """\
-_ROOT_VALUE_FLAGS = {"-u", "--user", "-p", "--provider", "--search"}
+_ROOT_VALUE_FLAGS = {"-u", "--user", "-p", "--provider"}
 _SPLIT_OPS = {";", "&&", "||", "|", "&", "\\n", "(", ")"}
 _WRAPPER_CMDS = {"env", "command", "builtin", "nohup", "sudo", "exec"}
 _PY_RE = re.compile(r"^python(?:3(?:\\.\\d+)?)?$")

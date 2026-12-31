@@ -84,8 +84,8 @@ def get_memex_for_injection(
             "- `syke record` sends new evidence to the next synthesis; it is not "
             "memory yet.\n"
             "- Do not guess a wait time. Tell the user setup is complete but "
-            "MEMEX is not ready yet; they can run `syke sync`, check "
-            "`syke status --json`, or keep working while the daemon builds it."
+            "MEMEX is not ready yet; they can run `syke memex refresh`, check "
+            "`syke --json`, or keep working while the daemon builds it."
         )
 
     return content

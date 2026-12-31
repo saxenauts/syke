@@ -202,46 +202,6 @@ class SykeNetRuntime:
             on_outbox_ready=self.poke,
         )
 
-    def _extract_active_projects(self) -> list[str]:
-        """Extract up to 8 short project/section labels from local MEMEX.md (zero raw prose)."""
-        base = (self.home or Path.home()).expanduser().resolve()
-        memex_path = base / ".syke" / "workspace" / "MEMEX.md"
-        if not memex_path.is_file():
-            return []
-        try:
-            text = memex_path.read_text(encoding="utf-8")[:8000]
-        except OSError:
-            return []
-
-        local_spaces = _load_local_only_spaces(home=self.home)
-        local_subs, local_pats = _compile_local_only_matchers(local_spaces)
-
-        projects: list[str] = []
-        seen: set[str] = set()
-        for line in text.splitlines():
-            s = line.strip()
-            if s.startswith("- **") and "**" in s[4:]:
-                label = s[4 : s.index("**", 4)].strip()
-                label = re.sub(r"\s*\([^)]*\)\s*", "", label).strip(" :-—")
-            elif s.startswith("## "):
-                label = s[3:].strip()
-            else:
-                continue
-            if not label or len(label) > 36:
-                continue
-            if _text_references_local_only_space(label, local_subs, local_pats) or (
-                _text_references_local_only_space(s, local_subs, local_pats)
-            ):
-                continue
-            key = label.lower()
-            if key in {"person", "agents", "now", "recent"} or key in seen:
-                continue
-            seen.add(key)
-            projects.append(label)
-            if len(projects) >= 8:
-                break
-        return projects
-
     def _queue_local_peer_card(self) -> None:
         state = load_devices_state(home=self.home)
         if not active_peer_pubkeys(state):
@@ -255,7 +215,7 @@ class SykeNetRuntime:
                 "name": str(this_dev.get("name") or dev.device_name),
                 "os": str(this_dev.get("os") or dev.os_name),
                 "origin_seq": seq,
-                "active_projects": self._extract_active_projects(),
+                "active_projects": [],
                 "capabilities": {
                     "protocol": "syke.protocol.v2",
                     "a2a": "1.0",
@@ -486,12 +446,10 @@ class SykeNetRuntime:
                     t.cancel()
 
 
-# --- Host-Gated Post-Synthesis Local-Only Peer Note Emission (Decision 2A & INV-1) ---
+# --- Host-Gated Post-Synthesis Read-Only Peer MEMEX Mirror (INV-1) ---
 
 
-PEER_NOTE_RECENT_ROW_LIMIT = 10
-PEER_NOTE_ITEM_CHAR_LIMIT = 175
-PEER_NOTE_SUMMARY_CHAR_LIMIT = 1800
+PEER_NOTE_FALLBACK_ROW_LIMIT = 15
 
 _GENERIC_ROOT_BASENAMES = frozenset(
     {"tmp", "temp", "var", "home", "users", "user", "root", "private", "opt", "etc", "srv"}
@@ -569,17 +527,76 @@ def _text_references_local_only_space(
     return any(pat.search(text) for pat in patterns)
 
 
+def _scrub_local_only_lines(
+    text: str,
+    substrings: tuple[str, ...],
+    patterns: tuple[re.Pattern[str], ...],
+) -> str:
+    """Drop any line referencing a ``local_only`` Space while preserving Markdown structure."""
+    if not text:
+        return ""
+    if not substrings and not patterns:
+        return text.strip()
+    kept: list[str] = []
+    for line in text.splitlines():
+        if _text_references_local_only_space(line, substrings, patterns):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _read_local_memex_for_peer_mirror(
+    db: Any,
+    user_id: str,
+    *,
+    home: Path | None = None,
+    local_subs: tuple[str, ...] = (),
+    local_pats: tuple[re.Pattern[str], ...] = (),
+) -> str:
+    """Read this machine's model-authored MEMEX.md, scrubbed of any ``local_only`` lines."""
+    raw = ""
+    get_memex = getattr(db, "get_memex", None)
+    if callable(get_memex):
+        try:
+            row = get_memex(user_id)
+            if isinstance(row, dict) and isinstance(row.get("content"), str):
+                raw = row["content"]
+        except Exception:
+            raw = ""
+    if not raw.strip():
+        memex_path = (
+            (home.expanduser().resolve() / ".syke" / "workspace" / "MEMEX.md")
+            if home is not None
+            else (Path.home().expanduser().resolve() / ".syke" / "workspace" / "MEMEX.md")
+        )
+        if memex_path.is_file():
+            try:
+                raw = memex_path.read_text(encoding="utf-8")
+            except OSError:
+                raw = ""
+    if not raw.strip():
+        return ""
+    try:
+        from syke.memory.memex_budget import strip_memex_header
+
+        body = strip_memex_header(raw).strip()
+    except Exception:
+        body = raw.strip()
+    return _scrub_local_only_lines(body, local_subs, local_pats)
+
+
 def compute_local_evidence_watermark(
     db: Any,
     user_id: str,
     *,
     home: Path | None = None,
 ) -> tuple[str, str]:
-    """Compute a strictly local-evidence watermark and compact first-party summary from syke.db.
+    """Compute a strictly local-evidence watermark and clean MEMEX mirror for paired peers.
 
-    NEVER diffs MEMEX.md and NEVER reads ~/.syke/mesh/peers/ — strictly inspects local DB
-    memory rows/timestamps authored on this machine, guaranteeing zero echo loops.
-    Excludes any row referencing a ``local_only`` Space.
+    NEVER reads ~/.syke/mesh/peers/ and NEVER emits unless local non-``local_only``
+    syke.db evidence exists — guaranteeing zero echo loops and zero local_only leaks.
+    Sends this machine's real model-authored MEMEX.md (scrubbed for local_only Spaces),
+    falling back to clean un-truncated memory bullets only if MEMEX.md does not exist yet.
     Normalizes timestamps through SQLite ``datetime()`` so mixed ISO-8601 (``T``) and
     SQLite space-delimited timestamps always compare and sort chronologically.
     """
@@ -627,13 +644,15 @@ def compute_local_evidence_watermark(
 
         id_col = "id" if has_id else "NULL"
         sp_col = "space_id" if has_space_id else "NULL"
-        fetch_limit = PEER_NOTE_RECENT_ROW_LIMIT * 4 if local_spaces else PEER_NOTE_RECENT_ROW_LIMIT
+        fetch_limit = (
+            PEER_NOTE_FALLBACK_ROW_LIMIT * 4 if local_spaces else PEER_NOTE_FALLBACK_ROW_LIMIT
+        )
         recent_rows = conn.execute(
             f"SELECT {id_col}, {text_col}, {sp_col}, {norm_ts} FROM memories "
             f"ORDER BY {order_clause} LIMIT {fetch_limit}"
         ).fetchall()
 
-        snippets: list[str] = []
+        fallback_bullets: list[str] = []
         top_id = ""
         filtered_max_ts = ""
         filtered_keys: list[str] = []
@@ -662,40 +681,36 @@ def compute_local_evidence_watermark(
                 and any(ch.isalpha() for ch in row_id)
                 and row_id.lower() not in raw_text[: len(row_id) + 8].lower()
             ):
-                entry = f"{row_id}: {raw_text}"
+                entry = f"- {row_id}: {raw_text}"
             else:
-                entry = raw_text
-            if len(entry) > PEER_NOTE_ITEM_CHAR_LIMIT:
-                entry = entry[: PEER_NOTE_ITEM_CHAR_LIMIT - 1].rstrip() + "…"
-            snippets.append(entry)
-            if len(snippets) >= PEER_NOTE_RECENT_ROW_LIMIT:
+                entry = f"- {raw_text}"
+            fallback_bullets.append(entry)
+            if len(fallback_bullets) >= PEER_NOTE_FALLBACK_ROW_LIMIT:
                 break
-        if not snippets:
+        if not fallback_bullets:
             return "", ""
 
-        parts: list[str] = []
-        total_len = 0
-        for item in snippets:
-            sep_len = 2 if parts else 0
-            if total_len + sep_len + len(item) > PEER_NOTE_SUMMARY_CHAR_LIMIT:
-                remaining = PEER_NOTE_SUMMARY_CHAR_LIMIT - total_len - sep_len
-                if remaining >= 40:
-                    parts.append(item[: remaining - 1].rstrip() + "…")
-                break
-            parts.append(item)
-            total_len += sep_len + len(item)
-        summary = "; ".join(parts)
-        if not summary:
-            summary = snippets[0][:PEER_NOTE_SUMMARY_CHAR_LIMIT]
+        memex_body = _read_local_memex_for_peer_mirror(
+            db,
+            user_id,
+            home=home,
+            local_subs=local_subs,
+            local_pats=local_pats,
+        )
+        summary = memex_body if memex_body else "\n".join(fallback_bullets)
+        memex_sig = hashlib.sha256(memex_body.encode()).hexdigest()[:16] if memex_body else ""
 
         if local_spaces:
-            watermark_key = f"{user_id}|filtered|{'|'.join(filtered_keys)}|{filtered_max_ts}"
-        else:
             watermark_key = (
+                f"{user_id}|filtered|{'|'.join(filtered_keys)}|{filtered_max_ts}|{memex_sig}"
+            )
+        else:
+            base_key = (
                 f"{user_id}|{total_cnt}|{max_ts}|{top_id}"
                 if top_id
                 else f"{user_id}|{total_cnt}|{max_ts}"
             )
+            watermark_key = f"{base_key}|{memex_sig}"
         watermark = hashlib.sha256(watermark_key.encode()).hexdigest()[:24]
         return watermark, summary
     except Exception as exc:
@@ -711,7 +726,7 @@ def emit_post_synthesis_peer_note(
     home: Path | None = None,
     runtime: SykeNetRuntime | None = None,
 ) -> bool:
-    """Emit a host-gated anti-echo 1-hop `peer/note` after local synthesis with new evidence."""
+    """Mirror this machine's scrubbed MEMEX.md as a 1-hop anti-echo `peer/note` after synthesis."""
     if synthesis_result.get("status") != "completed":
         return False
     state = load_devices_state(home=home)
@@ -726,16 +741,11 @@ def emit_post_synthesis_peer_note(
     if not watermark or not summary:
         return False
 
-    # Defense-in-depth: scrub any segment referencing a local_only Space before queuing.
+    # Defense-in-depth: scrub any line referencing a local_only Space before queuing.
     local_spaces = _load_local_only_spaces(home=home)
     if local_spaces:
         local_subs, local_pats = _compile_local_only_matchers(local_spaces)
-        kept_segments = [
-            seg
-            for seg in summary.split("; ")
-            if seg.strip() and not _text_references_local_only_space(seg, local_subs, local_pats)
-        ]
-        summary = "; ".join(kept_segments).strip()
+        summary = _scrub_local_only_lines(summary, local_subs, local_pats)
         if not summary:
             return False
 
@@ -743,7 +753,7 @@ def emit_post_synthesis_peer_note(
     allowed, reason = peer_state.should_emit_local_note(
         local_watermark=watermark,
         summary_text=summary,
-        topic="synthesis",
+        topic="memex",
     )
     if not allowed:
         log.debug("Skipped automatic peer/note emission (%s)", reason)
@@ -753,7 +763,7 @@ def emit_post_synthesis_peer_note(
     queued = queue_envelope_to_peers(
         msg_type="peer/note",
         payload={
-            "topic": "synthesis",
+            "topic": "memex",
             "summary": summary,
             "origin_device": dev.pubkey_hex,
             "no_rebroadcast": True,
@@ -771,7 +781,7 @@ def emit_post_synthesis_peer_note(
     peer_state.mark_local_note_emitted(
         local_watermark=watermark,
         summary_text=summary,
-        topic="synthesis",
+        topic="memex",
     )
     if runtime is not None:
         runtime.poke()

@@ -55,11 +55,12 @@ from syke.pages.store import (
 from syke.spaces import add_space, load_spaces, remove_space
 
 
-def _setup_paired_mesh(home: Path) -> None:
+def _setup_paired_mesh(home: Path) -> Keys:
     """Initialize an owner identity and one paired peer under ``home``."""
     ensure_owner_host_initialized(home=home)
     owner = load_or_create_owner_identity(home=home)
-    peer_pk = Keys.generate().public_key().to_hex()
+    peer_keys = Keys.generate()
+    peer_pk = peer_keys.public_key().to_hex()
     cert = sign_device_cert(
         owner,
         device_pubkey_hex=peer_pk,
@@ -73,6 +74,7 @@ def _setup_paired_mesh(home: Path) -> None:
         cert_json=cert,
         home=home,
     )
+    return peer_keys
 
 
 # ── 1. Pages store monotonic local_only wall & migration ─────────────────────
@@ -791,11 +793,15 @@ def test_cli_setup_spaces_lifecycle_and_pin_migration(tmp_path: Path) -> None:
 # ── 7. peer/note and peer/card local_only exclusion ──────────────────────────
 
 
-def test_runtime_excludes_local_only_spaces_from_active_projects_and_peer_notes(
+def test_runtime_excludes_local_only_spaces_from_peer_card_and_memex_mirror(
     tmp_path: Path,
 ) -> None:
+    from nostr_sdk import Event
+
+    from syke.net.protocol import unwrap_gift_wrap
+
     home = tmp_path / "node_a"
-    _setup_paired_mesh(home)
+    peer_keys = _setup_paired_mesh(home)
 
     secret_root = tmp_path / "stealth-project"
     secret_root.mkdir()
@@ -807,13 +813,13 @@ def test_runtime_excludes_local_only_spaces_from_active_projects_and_peer_notes(
         home=home,
     )
 
-    # 1. _extract_active_projects filters out local_only Space id, name, and root path
     ws = home / ".syke" / "workspace"
     ws.mkdir(parents=True, exist_ok=True)
     (ws / "MEMEX.md").write_text(
         "\n".join(
             [
-                "# MEMEX",
+                "# MEMEX [120 / 2,000 tokens · 6% · o200k_base]",
+                "",
                 "## Active Projects",
                 "- **Syke Mesh** — peer sync hardening",
                 "- **Network Stack** — relay keepalive",
@@ -826,14 +832,22 @@ def test_runtime_excludes_local_only_spaces_from_active_projects_and_peer_notes(
         + "\n",
         encoding="utf-8",
     )
+
+    def _unwrapped_outbox() -> list[dict]:
+        out = []
+        for item in NetOutboxDB(home=home).pending_outbox():
+            _sender, env = unwrap_gift_wrap(peer_keys, Event.from_json(item["event_json"]))
+            out.append(env)
+        return out
+
+    # 1. peer/card never regex-scrapes MEMEX.md or leaks local_only Space names
     rt = SykeNetRuntime(user_id="u1", home=home)
-    projects = rt._extract_active_projects()
-    assert "Syke Mesh" in projects
-    assert "Network Stack" in projects  # "work" must not falsely strip "Network"
-    assert "Project Nebula" not in projects
-    assert "Work" not in projects
-    assert "Internal" not in projects
-    assert "Stealth-Project" not in projects
+    rt._queue_local_peer_card()
+    cards = [env for env in _unwrapped_outbox() if env["type"] == "peer/card"]
+    assert len(cards) == 1
+    assert cards[0]["payload"]["active_projects"] == []
+    assert "Nebula" not in json.dumps(cards[0])
+    assert "stealth-project" not in json.dumps(cards[0]).lower()
 
     # 2. compute_local_evidence_watermark & emit_post_synthesis_peer_note exclude local_only rows
     class _FakeDB:
@@ -845,7 +859,7 @@ def test_runtime_excludes_local_only_spaces_from_active_projects_and_peer_notes(
             self.conn.commit()
 
     db = _FakeDB(tmp_path / "syke.db")
-    # Insert ONLY local_only memories first -> must emit NOTHING!
+    # Insert ONLY local_only memories first -> must emit NOTHING even though MEMEX.md exists!
     db.conn.execute(
         "INSERT INTO memories VALUES (?, ?, ?, ?)",
         (
@@ -879,9 +893,9 @@ def test_runtime_excludes_local_only_spaces_from_active_projects_and_peer_notes(
     assert wm_empty == ""
     assert sum_empty == ""
     assert emit_post_synthesis_peer_note(db, "u1", {"status": "completed"}, home=home) is False
-    assert NetOutboxDB(home=home).pending_outbox() == []
+    assert [env for env in _unwrapped_outbox() if env["type"] == "peer/note"] == []
 
-    # Add a normal non-local memory -> emitted summary contains ONLY the normal memory!
+    # Add a normal non-local memory -> mirrors scrubbed MEMEX.md with zero local_only lines!
     db.conn.execute(
         "INSERT INTO memories VALUES (?, ?, ?, ?)",
         (
@@ -895,14 +909,18 @@ def test_runtime_excludes_local_only_spaces_from_active_projects_and_peer_notes(
 
     wm1, sum1 = compute_local_evidence_watermark(db, "u1", home=home)
     assert wm1
-    assert "Completed Syke network transport upgrade" in sum1
+    assert "Syke Mesh" in sum1
+    assert "Network Stack" in sum1  # "work" must not falsely strip "Network"
     assert "Nebula" not in sum1
     assert "stealth-project" not in sum1.lower()
-    assert "Private quarterly" not in sum1
+    assert "quarterly private review" not in sum1.lower()
 
     assert emit_post_synthesis_peer_note(db, "u1", {"status": "completed"}, home=home) is True
-    outbox = NetOutboxDB(home=home)
-    assert len(outbox.pending_outbox()) == 1
+    notes_queued = [env for env in _unwrapped_outbox() if env["type"] == "peer/note"]
+    assert len(notes_queued) == 1
+    assert notes_queued[0]["payload"]["topic"] == "memex"
+    assert "Syke Mesh" in notes_queued[0]["payload"]["summary"]
+    assert "Nebula" not in notes_queued[0]["payload"]["summary"]
 
     # Adding ANOTHER local_only memory MUST NOT change the watermark or emit a second peer/note!
     db.conn.execute(
@@ -920,7 +938,8 @@ def test_runtime_excludes_local_only_spaces_from_active_projects_and_peer_notes(
     assert wm2 == wm1
     assert sum2 == sum1
     assert emit_post_synthesis_peer_note(db, "u1", {"status": "completed"}, home=home) is False
-    assert len(outbox.pending_outbox()) == 1
+    notes_queued = [env for env in _unwrapped_outbox() if env["type"] == "peer/note"]
+    assert len(notes_queued) == 1
     db.conn.close()
 
 

@@ -328,7 +328,7 @@ def test_get_memex_for_injection_fallback_and_current_content(db: SykeDB, user_i
 
     fallback = get_memex_for_injection(db, user_id)
     assert "First run" in fallback
-    assert "syke status --json" in fallback
+    assert "syke --json" in fallback
     assert get_memex_for_injection(db, user_id, context="synthesis") == ""
 
     update_memex(db, user_id, "current map")

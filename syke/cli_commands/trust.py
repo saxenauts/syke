@@ -225,34 +225,6 @@ def trust(ctx: click.Context, use_json: bool) -> None:
     )
 
 
-@trust.command("search")
-@click.argument("query", nargs=-1, required=True)
-@click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
-def trust_search(query: tuple[str, ...], use_json: bool) -> None:
-    """Offline capability finder: search Syke commands and workflows by intent."""
-    from syke.cli_support.discovery import search_capabilities
-
-    raw_query = " ".join(query).strip()
-    result = search_capabilities(raw_query)
-    if use_json:
-        click.echo(json.dumps(result, indent=2))
-        return
-    matches = result.get("matches", [])
-    if not matches:
-        console.print(
-            f"[dim]No commands matched {raw_query!r}. Try `syke --json` or `syke --help`.[/dim]"
-        )
-        return
-    console.print(f"[bold]Syke capabilities matching {raw_query!r}[/bold]\n")
-    for item in matches:
-        safety = f" [yellow]({item['safety']})[/yellow]" if item["safety"] != "auto_allowed" else ""
-        display_cmd = item.get("example") or item["command"]
-        console.print(f"  [cyan]{display_cmd}[/cyan]{safety}")
-        console.print(f"    {item['summary']}")
-        if item.get("note"):
-            console.print(f"    [dim]{item['note']}[/dim]")
-
-
 @trust.command("panic")
 @click.option("--json", "use_json", is_flag=True, help="Output structured JSON")
 @click.pass_context

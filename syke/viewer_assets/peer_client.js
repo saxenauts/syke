@@ -15,22 +15,12 @@ const DB_NAME = "syke_device_v1";
 const STORE_NAME = "kv";
 const PAIR_EVENT_KIND = 21059;
 const PROTOCOL_V2 = "syke.protocol.v2";
-const PROTOCOL_V1 = "syke.protocol.v1";
 const MAX_FUTURE_SKEW_S = 300;
 const MAX_SEEN_IDS = 2000;
 const MAX_ASK_THREAD = 60;
 const MAX_ASK_THREADS = 24;
 const PAGE_REF_RE =
   /(?:https?:\/\/[^\s"'<>()[\]#]+\/(?:index\.html)?|https?:\/\/[^\s"'<>()[\]#/]+|(?:^|[\s([`"':<]))#page=([0-9a-fA-F]{12,64})\b/gi;
-
-const LEGACY_TYPE_MAP = {
-  page_card: "page/card",
-  memex_delta: "peer/note",
-  remote_ask: "task/request",
-  remote_ask_chunk: "task/update",
-  remote_ask_result: "task/result",
-  device_revoke: "device/revoke",
-};
 
 export const VALID_V2_TYPES = new Set([
   "page/card",
@@ -53,7 +43,7 @@ export const VALID_V2_TYPES = new Set([
 ]);
 
 export function canonicalMessageType(rawType) {
-  return LEGACY_TYPE_MAP[rawType] || rawType;
+  return rawType;
 }
 
 export function parsePeerCapabilities(rawCaps) {
@@ -2012,7 +2002,7 @@ export function unwrapGiftWrapEvent(paired, event) {
   const sk = hexToBytes(paired.skHex);
   const unwrapped = nip59.unwrapEvent(event, sk);
   const env = JSON.parse(unwrapped.content);
-  if (!env || (env.proto !== PROTOCOL_V2 && env.proto !== PROTOCOL_V1)) return null;
+  if (!env || env.proto !== PROTOCOL_V2) return null;
   return { senderPubkey: unwrapped.pubkey, envelope: env };
 }
 

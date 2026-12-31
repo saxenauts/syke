@@ -347,33 +347,73 @@ class PeerStateDB:
         if origin != pk:
             # Defense-in-depth against multi-hop rebroadcast
             return False
-        digest = note_digest(clean_summary, topic)
+        clean_topic = topic.strip()
+        is_snapshot = clean_topic.lower() in {"memex", "synthesis"}
+        digest = note_digest(clean_summary, clean_topic)
         now = int(time.time())
         created = int(created_at if created_at is not None else now)
 
         with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO peer_notes (
-                    id, peer_pubkey, peer_name, origin_device, digest_sha256,
-                    topic, summary, evidence_refs_json, created_at, expires_at, received_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    note_id,
-                    pk,
-                    peer_name,
-                    origin,
-                    digest,
-                    topic.strip(),
-                    clean_summary,
-                    json.dumps(evidence_refs or [], separators=(",", ":")),
-                    created,
-                    int(expires_at or 0),
-                    now,
-                ),
-            )
-            inserted = cur.rowcount > 0
+            if is_snapshot:
+                existing = conn.execute(
+                    "SELECT 1 FROM peer_notes WHERE peer_pubkey = ? AND digest_sha256 = ? LIMIT 1",
+                    (pk, digest),
+                ).fetchone()
+                if existing is not None:
+                    inserted = False
+                else:
+                    conn.execute(
+                        """
+                        DELETE FROM peer_notes
+                        WHERE peer_pubkey = ? AND lower(topic) IN ('memex', 'synthesis')
+                        """,
+                        (pk,),
+                    )
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO peer_notes (
+                            id, peer_pubkey, peer_name, origin_device, digest_sha256,
+                            topic, summary, evidence_refs_json, created_at, expires_at, received_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            note_id,
+                            pk,
+                            peer_name,
+                            origin,
+                            digest,
+                            clean_topic,
+                            clean_summary,
+                            json.dumps(evidence_refs or [], separators=(",", ":")),
+                            created,
+                            int(expires_at or 0),
+                            now,
+                        ),
+                    )
+                    inserted = cur.rowcount > 0
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO peer_notes (
+                        id, peer_pubkey, peer_name, origin_device, digest_sha256,
+                        topic, summary, evidence_refs_json, created_at, expires_at, received_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        note_id,
+                        pk,
+                        peer_name,
+                        origin,
+                        digest,
+                        clean_topic,
+                        clean_summary,
+                        json.dumps(evidence_refs or [], separators=(",", ":")),
+                        created,
+                        int(expires_at or 0),
+                        now,
+                    ),
+                )
+                inserted = cur.rowcount > 0
             # Keep peer_cards fresh too
             conn.execute(
                 """
@@ -517,15 +557,28 @@ class PeerStateDB:
 
     def _render_peer_markdown(self, peer_pubkey: str) -> None:
         pk = peer_pubkey.lower().strip()
+        now = int(time.time())
         with self._connect() as conn:
             card = conn.execute("SELECT * FROM peer_cards WHERE peer_pubkey = ?", (pk,)).fetchone()
-            notes = conn.execute(
+            snapshot = conn.execute(
                 """
                 SELECT topic, summary, created_at FROM peer_notes
-                WHERE peer_pubkey = ? AND (expires_at = 0 OR expires_at > ?)
+                WHERE peer_pubkey = ?
+                  AND lower(topic) IN ('memex', 'synthesis')
+                  AND (expires_at = 0 OR expires_at > ?)
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (pk, now),
+            ).fetchone()
+            milestones = conn.execute(
+                """
+                SELECT topic, summary, created_at FROM peer_notes
+                WHERE peer_pubkey = ?
+                  AND lower(topic) NOT IN ('memex', 'synthesis')
+                  AND (expires_at = 0 OR expires_at > ?)
                 ORDER BY created_at DESC LIMIT 25
                 """,
-                (pk, int(time.time())),
+                (pk, now),
             ).fetchall()
         if card is None:
             return
@@ -535,7 +588,7 @@ class PeerStateDB:
         lines = [
             f"# Peer Syke: {name}",
             "",
-            "> Read-only peer summary (partitioned from local syke.db; never rebroadcast).",
+            "> Read-only peer mirror (partitioned from local syke.db; never rebroadcast).",
             f"- Pubkey: `{pk[:16]}…`",
             f"- OS: `{card['os_name']}`",
             f"- Card seq: `{card['origin_seq']}`",
@@ -543,14 +596,20 @@ class PeerStateDB:
         if projects:
             lines.append(f"- Active projects: {', '.join(str(p) for p in projects[:12])}")
         lines.append("")
-        lines.append("## Recent First-Party Notes")
-        if not notes:
-            lines.append("_No peer notes received yet._")
-        else:
-            for n in notes:
+        if snapshot is not None:
+            lines.append("## Peer MEMEX")
+            lines.append("")
+            lines.append(str(snapshot["summary"]).strip())
+            lines.append("")
+        if milestones:
+            lines.append("## Shared Milestones")
+            for n in milestones:
                 topic_prefix = f"**[{n['topic']}]** " if n["topic"] else ""
                 lines.append(f"- {topic_prefix}{n['summary']}")
-        lines.append("")
+            lines.append("")
+        if snapshot is None and not milestones:
+            lines.append("_No peer mirror or notes received yet._")
+            lines.append("")
         _atomic_write_text(self.mesh_peers_dir / fname, "\n".join(lines), mode=0o600)
         self._render_index_markdown()
 

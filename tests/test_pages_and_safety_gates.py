@@ -386,8 +386,8 @@ def test_pretooluse_share_guards_subprocess_across_agy_claude_and_codex(tmp_path
         return outs[0], outs[1], outs[2]
 
     for safe in (
-        "syke --search share",
-        "syke --search=share",
+        "syke --user share memex",
+        "syke --provider share memex",
         "syke share --help",
         "syke share -h",
         "syke share --schema",
@@ -401,7 +401,7 @@ def test_pretooluse_share_guards_subprocess_across_agy_claude_and_codex(tmp_path
     for gated in (
         "syke share file.html",
         "syke share --public file.html",
-        "syke --search share && syke share file.html",
+        "syke --user share memex && syke share file.html",
         "syke share --title audit secret.html",
         "syke share --title --help file.html",
         "/opt/homebrew/bin/syke share report.html",

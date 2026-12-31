@@ -65,7 +65,7 @@ _PRIMARY_REGISTRY: dict[str, tuple[str, str, str]] = {
     "trust": (
         "syke.cli_commands.trust",
         "trust",
-        "Security boundary audit, health doctor (--fix), status, cost, search, panic.",
+        "Security boundary audit, health doctor (--fix), status, cost, panic.",
     ),
     "setup": (
         "syke.cli_commands.setup",
@@ -190,7 +190,7 @@ def _extract_schema_command_path(root: click.Group, args: list[str]) -> list[str
         if tok == "--schema":
             i += 1
             continue
-        if tok in {"--user", "-u", "--provider", "-p", "--search"}:
+        if tok in {"--user", "-u", "--provider", "-p"}:
             i += 2
             continue
         if tok.startswith("-"):
@@ -279,7 +279,6 @@ class LazySykeGroup(click.Group):
         "\b\n"
         "Agent Discovery (<50ms offline):\n"
         "  syke --json                    Full orientation (peers, pages, health, next actions)\n"
-        '  syke --search "ask peer"       Find commands and flags by intent\n'
         "  syke ask --schema              Live JSON schema with dynamic peer names\n\n"
         "\b\n"
         "Everyday Examples:\n"
@@ -300,19 +299,13 @@ class LazySykeGroup(click.Group):
     "--json",
     "root_json",
     is_flag=True,
-    help="Output instant <50ms Agent Orientation Card (or JSON for --search)",
+    help="Output instant <50ms Agent Orientation Card",
 )
 @click.option(
     "--schema",
     "schema_flag",
     is_flag=True,
     help="Print live JSON Schema for root or any subcommand (e.g. `syke ask --schema`)",
-)
-@click.option(
-    "--search",
-    "search_query",
-    default=None,
-    help='Find Syke commands by intent offline (e.g. `syke --search "ask peer"`)',
 )
 @click.version_option(__version__)
 @click.pass_context
@@ -323,7 +316,6 @@ def cli(
     provider: str | None,
     root_json: bool,
     schema_flag: bool,
-    search_query: str | None,
 ) -> None:
     """Syke — Local-first personal memory sidekick & E2EE peer mesh."""
     _ensure_accessible_cwd()
@@ -344,27 +336,6 @@ def cli(
         click.echo(json.dumps(payload, indent=2))
         if not payload.get("ok"):
             ctx.exit(2)
-        return
-
-    if search_query is not None:
-        from syke.cli_support.discovery import search_capabilities
-
-        result = search_capabilities(search_query, user_id=user)
-        if root_json:
-            click.echo(json.dumps(result, indent=2))
-            return
-        matches = result.get("matches") or []
-        if not matches:
-            click.echo(f"No commands matched {search_query!r}. Run `syke --json` or `syke --help`.")
-            return
-        click.echo(f"Syke commands matching {search_query!r}:")
-        for item in matches:
-            tag = f" [{item['safety']}]" if item["safety"] != "auto_allowed" else ""
-            display_cmd = item.get("example") or item["command"]
-            click.echo(f"  {display_cmd}{tag}")
-            click.echo(f"    {item['summary']}")
-            if item.get("note"):
-                click.echo(f"    Note: {item['note']}")
         return
 
     if ctx.invoked_subcommand is None:

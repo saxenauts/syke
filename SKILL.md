@@ -33,7 +33,6 @@ Syke is the continuous agent on this person's machines. It reads what their AI a
 ## Instant discovery (offline)
 
 - `syke --json`: orientation card with this machine, paired peers and liveness, saved pages, health, safety tiers, and `next_actions`.
-- `syke --search "<intent>" --json`: find a command or workflow by intent.
 - `syke <cmd> --schema`: live JSON Schema with current peer names (for example `syke ask --schema`).
 
 ## The 8 verbs
@@ -46,7 +45,7 @@ Syke is the continuous agent on this person's machines. It reads what their AI a
 | `syke page save <file.html>` | Bundle and encrypt an HTML page in place. Returns key-free local `http://127.0.0.1:8765/#page=<id>` and remote `https://view.mysyke.com/#page=<id>` links, or local-only inside `--local` Spaces. Also `list`, `open`, `remove`. |
 | `syke peers` | List paired devices, `inspect <peer>`, `notes` (peer summaries), `ping`, `sync`, `pair`/`join`/`revoke`. |
 | `syke share <file.html>` | **HUMAN-GATED.** External friend link or `--public` snapshot (`audit`, `revoke`). |
-| `syke trust` | Boundary audit, `doctor --fix`, `status`, `cost`, `search`, `panic` (human-only). |
+| `syke trust` | Boundary audit, `doctor --fix`, `status`, `cost`, `panic` (human-only). |
 | `syke setup` | Onboarding (`--agent`), `auth`, `pi` (`status [--check]`, `upgrade [--version latest]`), `relay` (`id`, `use <url>`, `check`), `daemon` (`restart`), `web`, `spaces` (`list`/`add [--local]`/`remove`/`check`), `config`, `harnesses --fix`, `update`. |
 
 ## Connect a New Machine

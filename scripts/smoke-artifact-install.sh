@@ -31,7 +31,6 @@ SETUP_JSON="$TMP_ROOT/setup.json"
 SETUP_AGENT_JSON="$TMP_ROOT/setup-agent.json"
 SETUP_AGENT_EXIT="$TMP_ROOT/setup-agent.exit"
 ORIENT_JSON="$TMP_ROOT/orient.json"
-SEARCH_JSON="$TMP_ROOT/search.json"
 SCHEMA_ASK_JSON="$TMP_ROOT/schema-ask.json"
 
 mkdir -p "$HOME_DIR"
@@ -60,7 +59,6 @@ echo "[smoke] basic CLI commands"
 
 echo "[smoke] discovery & schema surfaces"
 "$SYKE_BIN" --json >"$ORIENT_JSON"
-"$SYKE_BIN" --search "pair phone" --json >"$SEARCH_JSON"
 "$SYKE_BIN" --schema ask >"$SCHEMA_ASK_JSON"
 
 echo "[smoke] JSON status surfaces"
@@ -80,7 +78,7 @@ set -e
 printf '%s' "$agent_exit" >"$SETUP_AGENT_EXIT"
 
 echo "[smoke] package assets and clean-install behavior"
-"$VENV_DIR/bin/python" - "$AUTH_JSON" "$DOCTOR_JSON" "$STATUS_JSON" "$SETUP_JSON" "$SETUP_AGENT_JSON" "$SETUP_AGENT_EXIT" "$doctor_exit" "$ORIENT_JSON" "$SEARCH_JSON" "$SCHEMA_ASK_JSON" <<'PY'
+"$VENV_DIR/bin/python" - "$AUTH_JSON" "$DOCTOR_JSON" "$STATUS_JSON" "$SETUP_JSON" "$SETUP_AGENT_JSON" "$SETUP_AGENT_EXIT" "$doctor_exit" "$ORIENT_JSON" "$SCHEMA_ASK_JSON" <<'PY'
 import json
 import sys
 from importlib.resources import files
@@ -94,9 +92,8 @@ from importlib.resources import files
     setup_agent_exit_path,
     doctor_exit_raw,
     orient_path,
-    search_path,
     schema_ask_path,
-) = sys.argv[1:11]
+) = sys.argv[1:10]
 doctor_exit = int(doctor_exit_raw)
 
 with open(auth_path, encoding="utf-8") as fh:
@@ -119,9 +116,6 @@ with open(setup_agent_exit_path, encoding="utf-8") as fh:
 
 with open(orient_path, encoding="utf-8") as fh:
     orient = json.load(fh)
-
-with open(search_path, encoding="utf-8") as fh:
-    search = json.load(fh)
 
 with open(schema_ask_path, encoding="utf-8") as fh:
     schema_ask = json.load(fh)
@@ -150,9 +144,6 @@ assert setup_agent_exit == setup_agent["exit_code"]
 assert orient["ok"] is True
 assert orient["schema"] == "syke.orientation.v1"
 assert "local_url" in orient["data"]["pages"]
-
-assert search["ok"] is True
-assert search["matches"], "expected matches from `syke --search`"
 
 assert schema_ask["ok"] is True
 assert schema_ask["command"] == "syke ask"

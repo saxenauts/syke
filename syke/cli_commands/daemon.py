@@ -388,7 +388,7 @@ def daemon_status_cmd(ctx: click.Context, use_json: bool) -> None:
     console.print(f"  Version:  [cyan]{__version__}[/cyan]", end="")
     if update_avail and latest_cached:
         console.print(
-            f"  [yellow]Update available: {latest_cached} — run: syke self-update[/yellow]"
+            f"  [yellow]Update available: {latest_cached} — run: syke setup update[/yellow]"
         )
     else:
         console.print()

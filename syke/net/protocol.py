@@ -1,4 +1,4 @@
-"""syke.protocol.v2 (A2A v1.0 over NIP-59 E2EE) + v1 shim and validate-on-dequeue gate."""
+"""syke.protocol.v2 (A2A v1.0 over NIP-59 E2EE) and validate-on-dequeue security gates."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ from syke.net.devices import (
 )
 
 PROTOCOL_VERSION = "syke.protocol.v2"
-LEGACY_PROTOCOL_VERSION = "syke.protocol.v1"
 MAX_ASK_HOPS = 2
 MAX_FUTURE_SKEW_S = 300
 INLINE_ENVELOPE_SPILL_BYTES = 24 * 1024  # Spill >24 KiB payloads to encrypted Blossom blobs
@@ -54,26 +53,13 @@ VALID_V2_TYPES = frozenset(
     }
 )
 
-LEGACY_V1_TO_V2: dict[str, str] = {
-    "page_card": "page/card",
-    "memex_delta": "peer/note",
-    "remote_ask": "task/request",
-    "remote_ask_chunk": "task/update",
-    "remote_ask_result": "task/result",
-    "device_revoke": "device/revoke",
-}
-
-V2_TO_LEGACY_V1: dict[str, str] = {v: k for k, v in LEGACY_V1_TO_V2.items()}
-
-VALID_TYPES = VALID_V2_TYPES | frozenset(LEGACY_V1_TO_V2.keys())
+VALID_TYPES = VALID_V2_TYPES
 
 
 def canonical_msg_type(raw_type: str) -> str:
-    """Normalize v1 or v2 wire type to its canonical syke.protocol.v2 message type."""
+    """Validate and return a canonical syke.protocol.v2 message type."""
     if raw_type in VALID_V2_TYPES:
         return raw_type
-    if raw_type in LEGACY_V1_TO_V2:
-        return LEGACY_V1_TO_V2[raw_type]
     raise ValueError(f"Unknown protocol message type: {raw_type!r}")
 
 
@@ -342,12 +328,9 @@ def build_envelope(
     proto: str = PROTOCOL_VERSION,
 ) -> dict[str, Any]:
     canon = canonical_msg_type(msg_type)
-    wire_type = canon
-    if proto == LEGACY_PROTOCOL_VERSION:
-        wire_type = V2_TO_LEGACY_V1.get(canon, canon)
     env: dict[str, Any] = {
         "proto": proto,
-        "type": wire_type,
+        "type": canon,
         "id": envelope_id or str(uuid7()),
         "sent_at": int(sent_at if sent_at is not None else time.time()),
         "ttl_s": int(ttl_s),
@@ -419,7 +402,7 @@ def validate_envelope_on_dequeue(
     """Enforce mandatory security & anti-echo gates on wake/dequeue before acting on peer msgs.
 
     Checks:
-      1. Protocol version (`syke.protocol.v2` or `syke.protocol.v1` shim) & allowed message type.
+      1. Protocol version (`syke.protocol.v2`) & allowed message type.
       2. Cryptographic own_device delegation cert signed by owner_pubkey (and NOT revoked).
       3. Owner-signed proof on `device/revoke` and `peer/roster` (blocks forged revokes).
       4. Replay protection (envelope id not already processed).
@@ -428,7 +411,7 @@ def validate_envelope_on_dequeue(
          + origin_device == sender_pubkey anti-echo invariant on `peer/note`.
     """
     proto = raw_envelope.get("proto")
-    if proto not in {PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION}:
+    if proto != PROTOCOL_VERSION:
         raise EnvelopeValidationError(f"Unsupported protocol: {proto!r}")
 
     wire_type = raw_envelope.get("type")

@@ -357,23 +357,44 @@ def test_pass0_revocation_anti_echo_deferral_and_backfill_dedupe(tmp_path: Path)
     )
     assert rep.revocations_applied == 1 and rep.asks_answered == 0 and ran == []
 
-    # Anti-echo INV-1: peer/note partitioned from control/, zero echo on repeat, hop=2 blocked
+    # Anti-echo INV-1: peer/note partitioned from control/, snapshot overwrites old snapshots
+    # while keeping explicit record milestones, zero echo on repeat, hop=2 & v1 blocked
     conn = sqlite3.connect(str(tmp_path / "b.db"))
     conn.execute("CREATE TABLE memories (id TEXT, content TEXT, updated_at TEXT)")
     conn.execute("INSERT INTO memories VALUES ('1','Shaders','2026-12-15T10:00:00Z')")
     conn.commit()
     db = type("_DB", (), {"conn": conn})()
-    note = {
-        "topic": "w",
-        "summary": "Host note",
+    old_snap = {
+        "topic": "synthesis",
+        "summary": "Old chopped snapshot blob",
         "origin_device": hd.pubkey_hex,
         "no_rebroadcast": True,
     }
-    gw_n, _ = _wrap(hd, pb["dev"].pubkey_hex, hc, "peer/note", note, hop_count=1)
-    assert sync.process_gift_wrap_batch([gw_n], home=pb["home"]).peer_notes_stored == 1
-    assert (pb["home"] / ".syke/mesh/peers/workstation.md").is_file() and not (
-        pb["home"] / ".syke/control"
-    ).exists()
+    record_note = {
+        "topic": "record",
+        "summary": "Explicit shared milestone",
+        "origin_device": hd.pubkey_hex,
+        "no_rebroadcast": True,
+    }
+    new_snap = {
+        "topic": "memex",
+        "summary": "## Projects\n- Real peer MEMEX mirror",
+        "origin_device": hd.pubkey_hex,
+        "no_rebroadcast": True,
+    }
+    gw_old, _ = _wrap(hd, pb["dev"].pubkey_hex, hc, "peer/note", old_snap, hop_count=1)
+    gw_rec, _ = _wrap(hd, pb["dev"].pubkey_hex, hc, "peer/note", record_note, hop_count=1)
+    gw_new, _ = _wrap(hd, pb["dev"].pubkey_hex, hc, "peer/note", new_snap, hop_count=1)
+    assert (
+        sync.process_gift_wrap_batch([gw_old, gw_rec, gw_new], home=pb["home"]).peer_notes_stored
+        == 3
+    )
+    peer_md_path = pb["home"] / ".syke/mesh/peers/workstation.md"
+    assert peer_md_path.is_file() and not (pb["home"] / ".syke/control").exists()
+    peer_md = peer_md_path.read_text(encoding="utf-8")
+    assert "Real peer MEMEX mirror" in peer_md
+    assert "Explicit shared milestone" in peer_md
+    assert "Old chopped snapshot blob" not in peer_md
     assert (
         runtime.emit_post_synthesis_peer_note(db, "u1", {"status": "completed"}, home=pb["home"])
         is True
@@ -387,8 +408,23 @@ def test_pass0_revocation_anti_echo_deferral_and_backfill_dedupe(tmp_path: Path)
         _val(
             hd.pubkey_hex,
             protocol.build_envelope(
-                msg_type="peer/note", payload=note, device_cert=hc, hop_count=2
+                msg_type="peer/note", payload=new_snap, device_cert=hc, hop_count=2
             ),
+            opk,
+        )
+    with pytest.raises(protocol.EnvelopeValidationError, match="Unsupported protocol"):
+        _val(
+            hd.pubkey_hex,
+            {
+                "proto": "syke.protocol.v1",
+                "type": "memex_delta",
+                "id": "v1-old",
+                "sent_at": int(time.time()),
+                "ttl_s": 60,
+                "hop_count": 1,
+                "device_cert": hc,
+                "payload": new_snap,
+            },
             opk,
         )
 

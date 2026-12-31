@@ -807,9 +807,14 @@ def peers_notes(ctx: click.Context, from_peer: str | None, limit: int, use_json:
         console.print("[dim]No peer notes received yet.[/dim]")
         return
     for n in notes:
-        topic = f" ({n['topic']})" if n.get("topic") else ""
+        topic_raw = str(n.get("topic") or "")
+        topic = f" ({topic_raw})" if topic_raw else ""
         peer_label = n.get("peer_name", "peer")
-        console.print(f"  • [bold]{peer_label}[/bold]{topic}: {n.get('summary', '')}")
+        body = str(n.get("summary", "")).strip()
+        if topic_raw.lower() in {"memex", "synthesis"} and "\n" in body:
+            console.print(f"\n[bold]{peer_label}[/bold]{topic}:\n{body}")
+        else:
+            console.print(f"  • [bold]{peer_label}[/bold]{topic}: {body}")
 
 
 @peers.command("ping")
